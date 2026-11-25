@@ -346,6 +346,19 @@
         "SH601212"
       ],
       "tags": []
+    },
+    {
+      "symbol": "QQQ",
+      "name": "Invesco QQQ Trust",
+      "market": "US",
+      "data_symbol": "QQQ",
+      "research_keyword": "QQQ",
+      "aliases": [
+        "QQQ",
+        "纳斯达克100指数ETF",
+        "Invesco QQQ"
+      ],
+      "tags": []
     }
   ]
 }
