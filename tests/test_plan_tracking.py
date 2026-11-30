@@ -45,6 +45,7 @@ def test_start_plan_monitor_is_idempotent_and_does_not_create_an_order(monkeypat
     try:
         assert first["plan_id"] == second["plan_id"]
         assert first["plan_id"] == "P00001"
+        assert first["condition"] == "zone_reclaim"
         assert session.query(JournalIdea).count() == 1
         assert session.query(PaperOrder).count() == 0
         event = session.query(JournalEvent).filter_by(event_type="plan_monitor_created").one()
@@ -83,6 +84,7 @@ def test_new_plan_can_use_72_hours_and_4h_without_replacing_existing_plan(monkey
         direction="short",
         entry_zone_low=2274,
         entry_zone_high=2283,
+        condition="zone_breakout",
         interval="4h",
         valid_hours=72,
     )
@@ -92,6 +94,7 @@ def test_new_plan_can_use_72_hours_and_4h_without_replacing_existing_plan(monkey
     assert first["plan_id"] == "P00001"
     assert second["plan_id"] == "P00002"
     assert second["interval"] == "4h"
+    assert second["condition"] == "zone_breakout"
     session = TestingSession()
     try:
         ideas = session.query(JournalIdea).order_by(JournalIdea.created_at, JournalIdea.id).all()
@@ -322,6 +325,68 @@ def test_monitor_notifies_once_after_zone_touch_and_rejection(monkeypatch, tmp_p
         session.close()
 
 
+def test_breakout_monitor_notifies_on_close_above_zone_from_inside(monkeypatch, tmp_path: Path):
+    TestingSession = _database(monkeypatch, tmp_path)
+    created = datetime(2026, 11, 4, 0, 1, tzinfo=timezone.utc)
+    session = TestingSession()
+    session.add(JournalIdea(
+        idea_id="P00002",
+        session_id="sess_1",
+        source_request_id="req_breakout",
+        symbol="ETH_USDT",
+        symbol_key="ETH_USDT",
+        interval="15m",
+        side="long",
+        setup_type="plan_monitor",
+        state="watch",
+        entry_zone_low=100,
+        entry_zone_high=110,
+        valid_until=created + timedelta(hours=8),
+        created_at=created,
+        updated_at=created,
+        meta_json={"plan_monitor": {
+            "status": "active",
+            "condition": "zone_breakout",
+            "last_entry_bar": "",
+            "destination": {"receive_id": "ou_user_1", "receive_id_type": "open_id"},
+        }},
+    ))
+    session.commit()
+    session.close()
+
+    payload = {"status": "success", "market": "crypto", "data": [
+        {"time": "2026-11-04T00:00:00+00:00", "high": 107, "low": 103, "close": 105},
+        {"time": "2026-11-04T00:15:00+00:00", "high": 112, "low": 104, "close": 111},
+    ]}
+    notices = []
+
+    async def notify(plan, candle):
+        notices.append((plan, candle))
+
+    result = asyncio.run(tracking.run_plan_monitor_cycle(
+        now=datetime(2026, 11, 4, 0, 30, tzinfo=timezone.utc),
+        market_fetcher=lambda **_kwargs: payload,
+        notifier=notify,
+    ))
+
+    assert result["triggered"] == 1
+    assert len(notices) == 1
+    plan, candle = notices[0]
+    assert candle["previous_close"] == 105
+    event = tracking.build_plan_monitor_event(plan, candle)
+    assert "前一根收盘 105" in event
+    assert "本根收盘 111 并上破观察区上沿 110" in event
+
+    session = TestingSession()
+    try:
+        idea = session.query(JournalIdea).filter_by(idea_id="P00002").one()
+        monitor = idea.meta_json["plan_monitor"]
+        assert monitor["status"] == "triggered"
+        assert monitor["condition"] == "zone_breakout"
+    finally:
+        session.close()
+
+
 def test_zone_reclaim_needs_a_zone_touch():
     result = tracking.evaluate_zone_reclaim(
         direction="short",
@@ -334,3 +399,49 @@ def test_zone_reclaim_needs_a_zone_touch():
 
     assert result["triggered"] is False
     assert result["zone_touched"] is False
+
+
+def test_zone_breakout_triggers_from_inside_the_zone_in_both_directions():
+    long_result = tracking.evaluate_zone_breakout(
+        direction="long",
+        zone_low=100,
+        zone_high=110,
+        previous_close=105,
+        candles=[{"high": 112, "low": 104, "close": 111}],
+    )
+    short_result = tracking.evaluate_zone_breakout(
+        direction="short",
+        zone_low=100,
+        zone_high=110,
+        previous_close=105,
+        candles=[{"high": 106, "low": 98, "close": 99}],
+    )
+
+    assert long_result["triggered"] is True
+    assert long_result["previous_close"] == 105
+    assert short_result["triggered"] is True
+    assert short_result["previous_close"] == 105
+
+
+def test_zone_breakout_requires_a_new_close_across_the_boundary():
+    result = tracking.evaluate_zone_breakout(
+        direction="long",
+        zone_low=100,
+        zone_high=110,
+        previous_close=111,
+        candles=[{"high": 114, "low": 110, "close": 112}],
+    )
+
+    assert result["triggered"] is False
+
+
+def test_zone_breakout_does_not_trigger_on_a_wick_through_the_boundary():
+    result = tracking.evaluate_zone_breakout(
+        direction="long",
+        zone_low=100,
+        zone_high=110,
+        previous_close=105,
+        candles=[{"high": 114, "low": 104, "close": 109}],
+    )
+
+    assert result["triggered"] is False

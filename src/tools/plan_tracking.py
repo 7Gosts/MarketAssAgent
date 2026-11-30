@@ -70,6 +70,7 @@ def start_plan_monitor(
     direction: str,
     entry_zone_low: float,
     entry_zone_high: float,
+    condition: str = "zone_reclaim",
     interval: str = DEFAULT_INTERVAL,
     valid_hours: int = 8,
 ) -> dict[str, Any]:
@@ -80,6 +81,7 @@ def start_plan_monitor(
 
     clean_symbol = str(symbol or "").strip().upper().replace("-", "_")
     clean_direction = str(direction or "").strip().lower()
+    clean_condition = str(condition or "zone_reclaim").strip().lower()
     clean_interval = str(interval or DEFAULT_INTERVAL).strip().lower()
     try:
         low, high, hours = float(entry_zone_low), float(entry_zone_high), int(valid_hours)
@@ -94,6 +96,8 @@ def start_plan_monitor(
         or low >= high
     ):
         return {"status": "error", "message": "标的、方向或入场区间无效。"}
+    if clean_condition not in {"zone_reclaim", "zone_breakout"}:
+        return {"status": "error", "message": "触发模式支持 zone_reclaim 或 zone_breakout。"}
     if clean_interval not in INTERVAL_DURATIONS:
         return {"status": "error", "message": "监控周期支持 15m、1h 或 4h。"}
     if not 1 <= hours <= MAX_VALID_HOURS:
@@ -136,7 +140,7 @@ def start_plan_monitor(
             strategy_reason="后台入场条件提醒；不是模拟订单或开仓记录。",
             meta_json={"plan_monitor": {
                 "status": "active",
-                "condition": "zone_reclaim",
+                "condition": clean_condition,
                 "zone_touched": False,
                 "last_entry_bar": "",
                 "destination": destination,
@@ -235,6 +239,7 @@ def _plan_view(idea: JournalIdea) -> dict[str, Any]:
         "plan_id": idea.idea_id,
         "symbol": idea.symbol,
         "direction": idea.side,
+        "condition": str(monitor.get("condition") or "zone_reclaim"),
         "interval": idea.interval,
         "entry_zone": [idea.entry_zone_low, idea.entry_zone_high],
         "valid_until": idea.valid_until.isoformat() if idea.valid_until else None,
@@ -276,6 +281,29 @@ def evaluate_zone_reclaim(
                 return {"triggered": True, "zone_touched": touched, "candle": candle}
         previous_close = close
     return {"triggered": False, "zone_touched": touched, "candle": None}
+
+
+def evaluate_zone_breakout(
+    *, direction: str, zone_low: float, zone_high: float,
+    previous_close: float | None, candles: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Evaluate a newly closed candle crossing an entry-zone boundary."""
+    for candle in candles:
+        try:
+            close = float(candle["close"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if previous_close is not None:
+            crossed_up = previous_close <= zone_high and close > zone_high
+            crossed_down = previous_close >= zone_low and close < zone_low
+            if (direction == "short" and crossed_down) or (direction != "short" and crossed_up):
+                return {
+                    "triggered": True,
+                    "previous_close": previous_close,
+                    "candle": candle,
+                }
+        previous_close = close
+    return {"triggered": False, "previous_close": previous_close, "candle": None}
 
 
 def _closed_candles(
@@ -360,17 +388,32 @@ def _save_monitor(
 def build_plan_monitor_event(plan: dict[str, Any], candle: dict[str, Any]) -> str:
     interval = str(plan.get("interval") or DEFAULT_INTERVAL)
     direction = "做空" if plan["direction"] == "short" else "做多"
+    is_breakout = plan.get("monitor", {}).get("condition") == "zone_breakout"
     threshold = plan["zone_low"] if plan["direction"] == "short" else plan["zone_high"]
     comparison = "下方" if plan["direction"] == "short" else "上方"
     candle_time = _parse_time(candle.get("time"))
     close_time = (candle_time + INTERVAL_DURATIONS[interval]).astimezone(ZoneInfo("Asia/Shanghai"))
     bar_time = close_time.strftime("%Y-%m-%d %H:%M CST")
+    if is_breakout:
+        previous_close = candle.get("previous_close")
+        verb = "下破" if plan["direction"] == "short" else "上破"
+        boundary = "下沿" if plan["direction"] == "short" else "上沿"
+        condition_text = (
+            f"前一根收盘 {float(previous_close):g}，本根收盘 {float(candle['close']):g} 并"
+            f"{verb}观察区{boundary} {threshold:g}。"
+            if previous_close is not None
+            else f"本根收盘 {float(candle['close']):g} 并{verb}观察区{boundary} {threshold:g}。"
+        )
+    else:
+        condition_text = (
+            f"{interval} K线范围曾触及观察区，随后收盘回到 "
+            f"{threshold:g}{comparison}。"
+        )
     return (
         "【后台计划监控事件，非用户原话】\n"
         f"计划编号：{plan['plan_id']}\n"
         f"程序已确认：{plan['symbol']} {direction}观察规则触发。"
-        f"{interval} K线范围曾触及观察区，随后收盘回到 "
-        f"{threshold:g}{comparison}。观察区 {plan['zone_low']:g}–{plan['zone_high']:g}，"
+        f"{condition_text}观察区 {plan['zone_low']:g}–{plan['zone_high']:g}，"
         f"该根最高 {float(candle['high']):g}、最低 {float(candle['low']):g}、"
         f"收盘 {float(candle['close']):g}，K线收盘时间 {bar_time}。"
         f"行情来源：{candle.get('source') or '行情数据接口'}。\n\n"
@@ -479,15 +522,25 @@ async def run_plan_monitor_cycle(
             all_candles = _closed_candles(payload, current, interval)
             first_index = next((i for i, c in enumerate(all_candles) if c["_start"] == fresh[0]["_start"]), 0)
             previous_close = float(all_candles[first_index - 1]["close"]) if first_index else None
-            result = evaluate_zone_reclaim(
-                direction=plan["direction"],
-                zone_low=plan["zone_low"],
-                zone_high=plan["zone_high"],
-                already_touched=bool(monitor.get("zone_touched")),
-                previous_close=previous_close,
-                candles=fresh,
-            )
-            monitor["zone_touched"] = result["zone_touched"]
+            condition = str(monitor.get("condition") or "zone_reclaim")
+            if condition == "zone_breakout":
+                result = evaluate_zone_breakout(
+                    direction=plan["direction"],
+                    zone_low=plan["zone_low"],
+                    zone_high=plan["zone_high"],
+                    previous_close=previous_close,
+                    candles=fresh,
+                )
+            else:
+                result = evaluate_zone_reclaim(
+                    direction=plan["direction"],
+                    zone_low=plan["zone_low"],
+                    zone_high=plan["zone_high"],
+                    already_touched=bool(monitor.get("zone_touched")),
+                    previous_close=previous_close,
+                    candles=fresh,
+                )
+                monitor["zone_touched"] = result["zone_touched"]
             monitor["last_entry_bar"] = fresh[-1]["_start"].isoformat()
             if result["triggered"]:
                 candle = result["candle"]
@@ -498,6 +551,11 @@ async def run_plan_monitor_cycle(
                     "high": float(candle["high"]),
                     "low": float(candle["low"]),
                     "close": float(candle["close"]),
+                    **(
+                        {"previous_close": result["previous_close"]}
+                        if condition == "zone_breakout" and result["previous_close"] is not None
+                        else {}
+                    ),
                     "source": "Gate.io现货K线" if payload.get("market") == "crypto" else "AKShare K线",
                 }
                 if not _save_monitor(plan, status="notice_pending"):

@@ -168,6 +168,16 @@ def test_plan_monitor_tool_exposes_optional_interval_and_validity_defaults() -> 
     assert "valid_hours" not in spec.parameters["required"]
 
 
+def test_plan_monitor_tool_exposes_optional_condition_modes() -> None:
+    spec = get_tool_registry().get("start_plan_monitor")
+    assert spec is not None
+    condition = spec.parameters["properties"]["condition"]
+
+    assert condition["enum"] == ["zone_reclaim", "zone_breakout"]
+    assert condition["default"] == "zone_reclaim"
+    assert "condition" not in spec.parameters["required"]
+
+
 def test_analyze_market_reconciles_all_session_orders_before_analysis(monkeypatch) -> None:
     calls: list[tuple[str, dict[str, object]]] = []
 

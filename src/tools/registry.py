@@ -338,11 +338,16 @@ def _build_specs() -> list[ToolSpec]:
             name="start_plan_monitor",
             description=(
                 "创建后台入场条件提醒，不创建模拟订单。周期默认15m，可选1h或4h；有效期默认8小时，最长72小时。"
-                "仅监控所选周期K线触及价格区间后收回边界，不监控失效价、止损或止盈。"
+                "触发模式默认为zone_reclaim（触区后收回）；可选zone_breakout（收盘跨越区间边界，允许从区间内部触发）。"
+                "不监控失效价、止损或止盈。"
             ),
             parameters=_object_schema({
                 "symbol": _string("规范标的代码，例如 ETH_USDT"),
                 "direction": {"type": "string", "enum": ["long", "short"]},
+                "condition": {
+                    **_string("触发模式：zone_reclaim为触区后收回；zone_breakout为收盘跨越边界", enum=["zone_reclaim", "zone_breakout"]),
+                    "default": "zone_reclaim",
+                },
                 "entry_zone_low": _number("入场观察区下沿"),
                 "entry_zone_high": _number("入场观察区上沿"),
                 "interval": {
