@@ -162,6 +162,7 @@ def _build_specs() -> list[ToolSpec]:
             session_id=context.session_id,
             request_id=context.operation_id or context.request_id,
             plan_id=plan_id,
+            user_instruction=context.user_text,
         )
 
     def plan_monitors_with_context(*, context: ToolContext, **kwargs: Any) -> Any:
@@ -339,7 +340,8 @@ def _build_specs() -> list[ToolSpec]:
             description=(
                 "创建后台入场条件提醒，不创建模拟订单。周期默认15m，可选1h或4h；有效期默认8小时，最长72小时。"
                 "触发模式默认为zone_reclaim（触区后收回）；可选zone_breakout（收盘跨越区间边界，允许从区间内部触发）。"
-                "不监控失效价、止损或止盈。"
+                "做空zone_reclaim会先等待一根收盘低于下沿，再等待之后触区并重新收于下沿下方；"
+                "做多条件镜像。zone_breakout只提醒首次跨界，不等待反抽/回踩。不监控失效价、止损或止盈。"
             ),
             parameters=_object_schema({
                 "symbol": _string("规范标的代码，例如 ETH_USDT"),
@@ -367,7 +369,10 @@ def _build_specs() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="cancel_plan_monitor",
-            description="取消当前会话中指定的后台计划提醒；只接受精确 plan_id。",
+            description=(
+                "取消当前会话中精确 plan_id 的后台提醒。仅在用户当前消息明确要求取消时执行；"
+                "用户质疑、询问、纠正或讨论计划不等于取消授权。"
+            ),
             parameters=_object_schema(
                 {"plan_id": {**_string("精确计划提醒 ID"), "minLength": 1}},
                 required=["plan_id"],

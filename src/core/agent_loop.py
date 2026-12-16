@@ -117,6 +117,7 @@ class NativeAgentLoop:
                     request_id=str(state.get("request_id") or ""),
                     operation_id=planned.operation_id if planned is not None else "",
                     turn_user_seq=turn_user_seq,
+                    user_text=str(state.get("user_text") or ""),
                     conversation_scope=getattr(event_journal, "scope", None),
                     event_store=getattr(event_journal, "store", None),
                 )

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -161,7 +162,12 @@ def start_plan_monitor(
             new_idea_state="watch",
             event_time=now,
             request_id=clean_request,
-            payload_json={"symbol": clean_symbol, "interval": clean_interval, "direction": clean_direction},
+            payload_json={
+                "symbol": clean_symbol,
+                "interval": clean_interval,
+                "direction": clean_direction,
+                "condition": clean_condition,
+            },
             created_at=now,
         ))
         session.commit()
@@ -174,7 +180,49 @@ def start_plan_monitor(
         session.close()
 
 
-def cancel_plan_monitor(*, session_id: str, plan_id: str, request_id: str = "") -> dict[str, Any]:
+_CANCEL_ACTION = r"(?:取消|撤销|停止|停掉|关闭|关掉)(?:一下|掉)?"
+_CANCEL_TARGET = r"(?:(?:这个|该|当前)?(?:后台)?(?:计划|提醒|监控)|这条提醒|(?:计划|提醒|监控)\s*P\d{1,12}|P\d{1,12})"
+
+
+def _user_explicitly_requests_cancel(user_instruction: str, plan_id: str) -> bool:
+    text = " ".join(str(user_instruction or "").split())
+    clean_plan_id = str(plan_id or "").strip()
+    if not text or not re.fullmatch(r"P\d{1,12}", clean_plan_id):
+        return False
+    mentioned_plan_ids = re.findall(r"\bP\d{1,12}\b", text, flags=re.IGNORECASE)
+    if mentioned_plan_ids and clean_plan_id.upper() not in {item.upper() for item in mentioned_plan_ids}:
+        return False
+    if "?" in text or "？" in text:
+        return False
+    if re.search(r"(?:取消|撤销|停止|停掉|关闭|关掉).{0,18}(?:因为|为什么|原因|不合理|有问题|是否|能否|是不是)", text):
+        return False
+    if re.search(r"(?:不要|别|不想|不需要|不必|没必要|不|暂不|先不|无需|不用)\s*(?:再)?\s*" + _CANCEL_ACTION, text):
+        return False
+
+    request_prefix = r"(?:请|麻烦|帮我|替我|帮忙|我想(?:要)?|我决定|我改主意)[，,：:\s]*"
+    target = (
+        rf"(?:{_CANCEL_TARGET})(?:\s*{re.escape(clean_plan_id)})?"
+        rf"|(?:提醒|计划|监控)?\s*{re.escape(clean_plan_id)}(?:的(?:提醒|计划|监控))?"
+    )
+    punctuation = r"[。.!！\s]*"
+    patterns = (
+        r"^" + request_prefix + r"(?:把\s*)?" + target + r"\s*" + _CANCEL_ACTION + punctuation + r"$",
+        r"^" + request_prefix + _CANCEL_ACTION + r"\s*" + target + punctuation + r"$",
+        r"^(?:把\s*)?" + target + r"\s*" + _CANCEL_ACTION + punctuation + r"$",
+        r"^" + _CANCEL_ACTION + r"\s*" + target + punctuation + r"$",
+    )
+    return any(re.search(pattern, text) is not None for pattern in patterns)
+
+
+def cancel_plan_monitor(
+    *, session_id: str, plan_id: str, request_id: str = "", user_instruction: str = "",
+) -> dict[str, Any]:
+    if not _user_explicitly_requests_cancel(user_instruction, plan_id):
+        return {
+            "status": "confirmation_required",
+            "plan_id": plan_id,
+            "message": "未取消提醒。仅当用户当前消息明确要求取消该计划时才执行；询问或指出计划不合理不等于取消。",
+        }
     session = get_session()
     try:
         idea = session.query(JournalIdea).filter(
@@ -234,23 +282,61 @@ def get_plan_monitors(*, session_id: str, symbol: str = "") -> dict[str, Any]:
 
 def _plan_view(idea: JournalIdea) -> dict[str, Any]:
     monitor = _monitor_data(idea)
+    interval = idea.interval
+    low = float(idea.entry_zone_low)
+    high = float(idea.entry_zone_high)
+    direction = idea.side
+    condition = str(monitor.get("condition") or "zone_reclaim")
     return {
         "status": str(monitor.get("status") or "active"),
         "plan_id": idea.idea_id,
         "symbol": idea.symbol,
         "direction": idea.side,
-        "condition": str(monitor.get("condition") or "zone_reclaim"),
-        "interval": idea.interval,
+        "condition": condition,
+        "trigger_rule": _trigger_rule(
+            direction=direction,
+            condition=condition,
+            interval=interval,
+            zone_low=low,
+            zone_high=high,
+        ),
+        "interval": interval,
         "entry_zone": [idea.entry_zone_low, idea.entry_zone_high],
         "valid_until": idea.valid_until.isoformat() if idea.valid_until else None,
     }
+
+
+def _trigger_rule(
+    *, direction: str, condition: str, interval: str, zone_low: float, zone_high: float,
+) -> str:
+    if condition == "zone_breakout":
+        if direction == "short":
+            return (
+                f"单阶段下破提醒：前一根已收线{interval} K线收盘价不低于观察区下沿 {zone_low:g}，"
+                f"本根收盘价低于 {zone_low:g} 时触发；不等待之后的反抽。"
+            )
+        return (
+            f"单阶段上破提醒：前一根已收线{interval} K线收盘价不高于观察区上沿 {zone_high:g}，"
+            f"本根收盘价高于 {zone_high:g} 时触发；不等待之后的回踩。"
+        )
+    if direction == "short":
+        return (
+            f"做空反抽确认：①至少一根{interval} K线收盘价低于观察区下沿 {zone_low:g}；"
+            f"②之后一根K线的前收仍低于 {zone_low:g}，且最高价触及观察区 {zone_low:g}–{zone_high:g}；"
+            f"③该触区K线或之后的K线收盘价低于 {zone_low:g} 时触发。"
+        )
+    return (
+        f"做多回踩确认：①至少一根{interval} K线收盘价高于观察区上沿 {zone_high:g}；"
+        f"②之后一根K线的前收仍高于 {zone_high:g}，且最低价触及观察区 {zone_low:g}–{zone_high:g}；"
+        f"③该触区K线或之后的K线收盘价高于 {zone_high:g} 时触发。"
+    )
 
 
 def evaluate_zone_reclaim(
     *, direction: str, zone_low: float, zone_high: float, already_touched: bool,
     previous_close: float | None, candles: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Evaluate a zone touch followed by a close back outside the zone."""
+    """Evaluate a prior close beyond the boundary, zone retest, and rejection close."""
     touched = already_touched
     for candle in candles:
         try:
@@ -406,12 +492,20 @@ def build_plan_monitor_event(plan: dict[str, Any], candle: dict[str, Any]) -> st
         )
     else:
         condition_text = (
-            f"{interval} K线范围曾触及观察区，随后收盘回到 "
+            f"已满足前收在线外、之后触及观察区并收回的规则；本次确认K线收盘回到 "
             f"{threshold:g}{comparison}。"
         )
+    trigger_rule = _trigger_rule(
+        direction=plan["direction"],
+        condition=str(plan.get("monitor", {}).get("condition") or "zone_reclaim"),
+        interval=interval,
+        zone_low=plan["zone_low"],
+        zone_high=plan["zone_high"],
+    )
     return (
         "【后台计划监控事件，非用户原话】\n"
         f"计划编号：{plan['plan_id']}\n"
+        f"本计划触发规则：{trigger_rule}\n"
         f"程序已确认：{plan['symbol']} {direction}观察规则触发。"
         f"{condition_text}观察区 {plan['zone_low']:g}–{plan['zone_high']:g}，"
         f"该根最高 {float(candle['high']):g}、最低 {float(candle['low']):g}、"

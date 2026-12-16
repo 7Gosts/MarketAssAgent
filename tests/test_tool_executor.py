@@ -178,6 +178,43 @@ def test_plan_monitor_tool_exposes_optional_condition_modes() -> None:
     assert "condition" not in spec.parameters["required"]
 
 
+def test_cancel_plan_monitor_receives_user_instruction_from_runtime_context(monkeypatch) -> None:
+    captured = {}
+
+    def fake_cancel(*, session_id: str, plan_id: str, request_id: str = "", user_instruction: str = ""):
+        captured.update(
+            session_id=session_id,
+            plan_id=plan_id,
+            request_id=request_id,
+            user_instruction=user_instruction,
+        )
+        return {"status": "confirmation_required"}
+
+    loaded_tools = registry_module._load_tools()
+    loaded_tools["cancel_plan_monitor"] = fake_cancel
+    monkeypatch.setattr(registry_module, "_load_tools", lambda: loaded_tools)
+    spec = get_tool_registry().get("cancel_plan_monitor")
+    assert spec is not None
+    assert "user_instruction" not in spec.parameters["properties"]
+
+    result = spec.execute(
+        context=ToolContext(
+            session_id="owner_session",
+            request_id="request_1",
+            user_text="这个计划不合理吧？",
+        ),
+        plan_id="P00013",
+    )
+
+    assert result["status"] == "confirmation_required"
+    assert captured == {
+        "session_id": "owner_session",
+        "plan_id": "P00013",
+        "request_id": "request_1",
+        "user_instruction": "这个计划不合理吧？",
+    }
+
+
 def test_analyze_market_reconciles_all_session_orders_before_analysis(monkeypatch) -> None:
     calls: list[tuple[str, dict[str, object]]] = []
 
