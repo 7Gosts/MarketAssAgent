@@ -47,6 +47,20 @@ def test_memory_api_user_profile_roundtrip(tmp_path: Path):
     assert "advice" in latest.changed_fields
 
 
+def test_memory_api_reports_whether_user_profile_exists(tmp_path: Path):
+    memory_api = _json_memory_api(tmp_path)
+
+    assert asyncio.run(memory_api.has_user_profile("u_profile_3")) is False
+    asyncio.run(
+        memory_api.update_user_profile(
+            UserProfile(user_id="u_profile_3", risk_profile="conservative"),
+            source="user_explicit",
+        )
+    )
+
+    assert asyncio.run(memory_api.has_user_profile("u_profile_3")) is True
+
+
 def test_memory_api_user_profile_audit_accumulates(tmp_path: Path):
     memory_api = _json_memory_api(tmp_path)
     profile = UserProfile(user_id="u_profile_2", preferred_style="left_side")

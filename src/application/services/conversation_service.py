@@ -8,6 +8,7 @@ from typing import Any
 from application.services.envelope_builder import build_conversation_envelope
 from core.agent import MarketReActAgent
 from core.conversation_scope import ConversationScope
+from core.llm_client import LLMClientError
 from infrastructure.memory.context_compactor import ContextOverflow
 from infrastructure.memory.event_store import LocalSessionEventStore, SessionEvent
 from infrastructure.memory.session_journal import SessionEventJournal
@@ -17,6 +18,15 @@ from utils.crash_injection import crash_if_requested
 
 
 logger = get_logger(__name__)
+
+
+def failure_reply(exc: Exception) -> tuple[str, str]:
+    """把轮次失败归为中止原因和给用户的回复；模型服务故障与其他故障分开说明。"""
+    if isinstance(exc, LLMClientError):
+        if exc.status_code in (402, 429):
+            return "provider_error", "模型服务额度不足或被限流，本次未能完成分析，请联系管理员或稍后重试。"
+        return "provider_error", "模型服务暂时不可用，请稍后重试。"
+    return "local_error", "本次处理失败，请稍后重试；如果持续出现，请联系管理员。"
 
 
 class ConversationService:
@@ -150,16 +160,33 @@ class ConversationService:
                 ),
                 deduplicated=accepted.deduplicated,
             )
-        except Exception:
-            try:
+        except Exception as exc:
+            reason, reply_text = failure_reply(exc)
+            logger.error(
+                "agent turn failed session_id=%s reason=%s error=%s",
+                event_session_id,
+                reason,
+                exc,
+            )
+            if extra_meta.get("background_notification"):
+                # 后台提醒没有用户在等待，不写入本地回复；由后台任务在下一轮重试。
                 journal.append_turn_aborted(
                     turn_user_seq=accepted.event.seq,
                     abort_nonce=external_message_id,
-                    reason="provider_error",
+                    reason=reason,
                 )
-            except Exception:
-                logger.exception("failed to persist turn abort session_id=%s", event_session_id)
-            raise
+                raise
+            return self._abort_with_local_reply(
+                journal=journal,
+                scope=scope,
+                session_id=event_session_id,
+                user_seq=accepted.event.seq,
+                request_id=external_message_id,
+                user_text=text,
+                reason=reason,
+                reply_text=reply_text,
+                deduplicated=accepted.deduplicated,
+            )
 
         reply_text = _extract_reply_text(result)
         assistant_seq = int((result.get("metadata") or {}).get("last_assistant_seq") or 0)

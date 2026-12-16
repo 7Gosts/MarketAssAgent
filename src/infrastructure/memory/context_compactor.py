@@ -32,6 +32,7 @@ class ContextBudget:
     reserve_tokens: int = 16384
     recent_fraction: float = 0.30
     estimator_margin: float = 0.08
+    full_result_turns: int | None = 2
 
     @property
     def prompt_tokens(self) -> int:
@@ -60,7 +61,10 @@ class SessionCompactor:
         extra = list(extra_messages or [])
         journal = SessionEventJournal(store=self.store, scope=scope, session_id=session_id)
         while True:
-            built = self.builder.build(scope=scope, session_id=session_id, system_prompt=system_prompt)
+            built = self.builder.build(
+                scope=scope, session_id=session_id, system_prompt=system_prompt,
+                full_result_turns=budget.full_result_turns,
+            )
             before = self._request_tokens([*built.messages, *extra], tool_schemas, budget)
             if before <= budget.prompt_tokens and not force:
                 return BuiltSessionContext(
@@ -90,6 +94,7 @@ class SessionCompactor:
                     break
                 retained = self.builder.render_messages(
                     scope=scope, system_prompt=system_prompt, visible_events=visible[cut:],
+                    full_result_turns=budget.full_result_turns,
                 )
                 selected = (cut, summary_messages)
                 if self._request_tokens([*retained, *extra], tool_schemas, budget) <= int(
@@ -127,6 +132,7 @@ class SessionCompactor:
                 candidate = self.builder.render_messages(
                     scope=scope, system_prompt=system_prompt,
                     visible_events=visible[cut:], checkpoint_summary=summary,
+                    full_result_turns=budget.full_result_turns,
                 )
                 after = self._request_tokens([*candidate, *extra], tool_schemas, budget)
                 if after >= before:
@@ -163,7 +169,10 @@ class SessionCompactor:
         previous: dict[str, Any],
         events: list[SessionEvent],
     ) -> list[Message]:
-        messages = self.builder.render_messages(scope=scope, system_prompt="", visible_events=events)
+        # 待摘要的历史不含当前轮，其中的大体积工具结果全部精简。
+        messages = self.builder.render_messages(
+            scope=scope, system_prompt="", visible_events=events, full_result_turns=0,
+        )
         records = [message.to_openai_dict() for message in messages[1:]]
         return [
             Message(role="system", content=(
