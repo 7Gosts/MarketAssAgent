@@ -359,6 +359,21 @@
         "Invesco QQQ"
       ],
       "tags": []
+    },
+    {
+      "symbol": "600600.SH",
+      "name": "青岛啤酒",
+      "market": "CN",
+      "data_symbol": "600600.SH",
+      "research_keyword": "青岛啤酒",
+      "aliases": [
+        "600600.SH",
+        "青岛啤酒",
+        "600600",
+        "SH600600",
+        "Tsingtao Brewery"
+      ],
+      "tags": []
     }
   ]
 }
