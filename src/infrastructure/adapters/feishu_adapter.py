@@ -14,7 +14,7 @@ from config.settings import settings
 from core.conversation_scope import ConversationScope, build_feishu_scope
 from infrastructure.adapters.renderers.feishu_renderer import FeishuRenderer
 from schemas.conversation import ConversationEnvelope
-from application.services.conversation_service import ConversationService
+from application.services.conversation_service import ConversationService, failure_reply
 from utils.logging_utils import get_logger
 from utils.crash_injection import crash_if_requested
 
@@ -350,6 +350,7 @@ class FeishuAdapter:
                 "external_message_id": external_message_id,
                 "chat_id": chat_id,
                 "chat_type": "group" if chat_id else "p2p",
+                "background_notification": True,
             },
             fallback_to_template=False,
             reject_aborted_notification=True,
@@ -456,7 +457,7 @@ class FeishuAdapter:
             )
             if use_template_fallback:
                 try:
-                    template = self._generate_template_fallback(route, str(e))
+                    template = self._generate_template_fallback(route, e)
                     await self._send_text_message(
                         text=template,
                         receive_id=receive_id,
@@ -464,7 +465,7 @@ class FeishuAdapter:
                     )
                     return {"code": 0, "msg": "success"}
                 except Exception:
-                    pass  # 降级也失败，抛出 HTTPException
+                    logger.exception("降级回复发送失败 receive_id=%s", _display_id(receive_id))
 
             raise RuntimeError("飞书消息处理失败") from e
 
@@ -630,13 +631,12 @@ class FeishuAdapter:
     # ── 降级模板 ──
 
     def _generate_template_fallback(
-        self, route: Dict[str, Any], error_msg: str
+        self, route: Dict[str, Any], error: Exception
     ) -> str:
-        """根据意图生成模板化降级回复"""
+        """根据意图和失败原因生成模板化降级回复"""
         intent = route.get("intent", "chat")
-        symbol = route.get("symbol", "")
         if intent in ("analyze", "followup"):
-            return f"{symbol or '该标的'}的技术分析暂时不可用，请稍后重试。"
+            return failure_reply(error)[1]
         if intent == "research":
             return "研报搜索暂时不可用，请稍后重试。"
         return "抱歉，我暂时无法处理您的请求，请稍后重试。"

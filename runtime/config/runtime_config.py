@@ -268,6 +268,7 @@ def get_agent_context_limits() -> dict[str, int | float]:
         "reserve_tokens": reserve,
         "recent_fraction": min(max(recent_fraction, 0.20), 0.50),
         "estimator_margin": 0.08,
+        "full_result_turns": _coerce_positive_int(cfg.get("full_result_turns"), 2, minimum=1),
     }
 
 

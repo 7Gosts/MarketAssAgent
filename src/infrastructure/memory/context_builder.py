@@ -22,6 +22,66 @@ class BuiltSessionContext:
     estimated_tokens: int
 
 
+_TRIMMED_RESULT_NOTE = "较早轮次的工具结果，已省略明细；需要时重新调用该工具或 get_previous_analysis_snapshot。"
+_JOURNAL_ORDER_FIELDS = (
+    "order_id", "idea_state", "direction", "entry_price", "order_status", "close_reason", "realized_pnl_pct",
+)
+
+
+def compact_tool_result(tool_name: str, result: Any) -> Any:
+    """压缩较早轮次的大体积工具结果，只保留后续对话仍会引用的事实；其他工具原样返回。"""
+    if not isinstance(result, dict):
+        return result
+    try:
+        out: dict[str, Any] = {key: result[key] for key in ("status", "message") if key in result}
+        if tool_name == "analyze_market":
+            items = []
+            for item in result.get("items") or []:
+                if not isinstance(item, dict):
+                    items.append(item)
+                    continue
+                row = {key: item[key] for key in ("symbol", "interval", "status", "message") if key in item}
+                analysis = item.get("analysis")
+                if isinstance(analysis, dict):
+                    zones = analysis.get("level_zones_v1") or {}
+                    row["analysis"] = {
+                        "current_price": analysis.get("current_price"),
+                        "ma_alignment": analysis.get("ma_alignment"),
+                        "ma_regime": analysis.get("ma_regime"),
+                        "level_zones_v1": {
+                            role: [
+                                {"low": zone.get("low"), "high": zone.get("high")}
+                                for zone in zones.get(role) or []
+                                if isinstance(zone, dict)
+                            ]
+                            for role in ("resistance_zones", "support_zones")
+                        },
+                    }
+                items.append(row)
+            out["items"] = items
+        elif tool_name == "get_journal_status":
+            for key in ("open_positions", "pending_orders", "recent_closed"):
+                out[key] = [
+                    {field: row[field] for field in _JOURNAL_ORDER_FIELDS if field in row}
+                    for row in (result.get(key) or [])
+                    if isinstance(row, dict)
+                ]
+        elif tool_name == "get_contract_sentiment":
+            statistics = [row for row in (result.get("statistics") or []) if isinstance(row, dict)]
+            out["errors"] = result.get("errors")
+            out["funding_rate"] = (result.get("contract") or {}).get("funding_rate")
+            out["latest_lsr_account"] = statistics[-1].get("lsr_account") if statistics else None
+        else:
+            return result
+    except Exception:
+        return result
+    out["_note"] = _TRIMMED_RESULT_NOTE
+    # 结果本身很小时，说明文字会让精简结果更大，此时保留原结果。
+    if len(json.dumps(out, ensure_ascii=False, default=str)) >= len(json.dumps(result, ensure_ascii=False, default=str)):
+        return result
+    return out
+
+
 class SessionContextBuilder:
     """Build model context from complete events on the explicitly active branch."""
 
@@ -35,6 +95,7 @@ class SessionContextBuilder:
         session_id: str,
         system_prompt: str,
         recent_turns: int | None = None,
+        full_result_turns: int | None = None,
     ) -> BuiltSessionContext:
         events = self.store.read_branch(scope=scope, session_id=session_id)
         checkpoint = self._latest_checkpoint(events, scope=scope)
@@ -51,6 +112,7 @@ class SessionContextBuilder:
             system_prompt=system_prompt,
             visible_events=visible_events,
             checkpoint_summary=summary,
+            full_result_turns=None if full_result_turns is None else max(1, int(full_result_turns)),
         )
 
         return BuiltSessionContext(
@@ -66,8 +128,12 @@ class SessionContextBuilder:
         system_prompt: str,
         visible_events: list[SessionEvent],
         checkpoint_summary: str = "",
+        full_result_turns: int | None = None,
     ) -> list[Message]:
+        """full_result_turns：最近多少个用户轮次保留完整工具结果；None 表示全部完整。"""
         self._assert_complete_tool_protocol(visible_events)
+        compact_through_turn = self._compact_through_turn(visible_events, full_result_turns)
+        turn_index = 0
         messages = [Message(role="system", content=str(system_prompt or "").strip())]
         if checkpoint_summary:
             messages.append(Message(
@@ -86,6 +152,7 @@ class SessionContextBuilder:
         for event in visible_events:
             payload = self._event_payload(scope, event)
             if event.event_type == "user/message":
+                turn_index += 1
                 messages.append(Message(role="user", content=str(payload.get("text") or "")))
             elif event.event_type == "assistant/message":
                 calls = tuple(
@@ -116,15 +183,26 @@ class SessionContextBuilder:
                     raise InvariantViolation("tool result has no reachable plan")
                 plan_payload = plan.payload or {}
                 result_payload = reconciled_results.get(event.seq, payload)
+                result = result_payload.get("result")
+                if turn_index <= compact_through_turn:
+                    result = compact_tool_result(str(plan_payload.get("tool_name") or ""), result)
                 messages.append(
                     tool_message(
                         tool_call_id=str(plan_payload.get("provider_tool_call_id") or ""),
                         name=str(plan_payload.get("tool_name") or ""),
-                        result=result_payload.get("result"),
+                        result=result,
                     )
                 )
 
         return messages
+
+    @staticmethod
+    def _compact_through_turn(events: list[SessionEvent], full_result_turns: int | None) -> int:
+        """返回需要精简工具结果的轮次序号上限（轮次从 1 起，0 表示不精简）。"""
+        if full_result_turns is None:
+            return 0
+        total_turns = sum(1 for event in events if event.event_type == "user/message")
+        return max(0, total_turns - max(0, int(full_result_turns)))
 
     def _event_payload(self, scope: ConversationScope, event: SessionEvent) -> dict[str, Any]:
         if event.payload_blob_ref and event.event_type in {"user/message", "assistant/message"}:

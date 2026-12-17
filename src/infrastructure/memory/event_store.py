@@ -8,6 +8,7 @@ import re
 import secrets
 import shutil
 import socket
+import threading
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -33,6 +34,24 @@ from utils.crash_injection import crash_if_requested
 
 logger = get_logger(__name__)
 _DEFAULT_ACTOR = object()
+_VERIFIED_PREFIX_CACHE_LIMIT = 8
+
+
+@dataclass(frozen=True)
+class _VerifiedPrefix:
+    """Already parsed and checksum-verified leading bytes of one session log file."""
+
+    size: int
+    digest: str
+    line_count: int
+    events: tuple[SessionEvent, ...]
+
+
+def _relationship_key(value: Any) -> Any:
+    """Dict key that keeps the equality semantics of comparing raw payload values."""
+    if value is None or isinstance(value, (int, str)):
+        return value
+    return ("value", json.dumps(value, ensure_ascii=False, sort_keys=True, default=str))
 
 
 class EventStoreError(RuntimeError):
@@ -171,6 +190,8 @@ class LocalSessionEventStore:
         self.partition_max_events = max(2, int(partition_max_events))
         self.erase_intent_timeout_seconds = max(1, int(erase_intent_timeout_seconds))
         self._unhealthy_reason = ""
+        self._verified_prefixes: dict[Path, _VerifiedPrefix] = {}
+        self._verified_prefix_lock = threading.Lock()
         for path in (
             self.root,
             self.sessions_dir,
@@ -922,10 +943,19 @@ class LocalSessionEventStore:
                 )
             raw = raw[:complete_length]
 
-        events: list[SessionEvent] = []
-        lines = bytes(raw).splitlines(keepends=True)
-        valid_offset = 0
-        for index, raw_line in enumerate(lines):
+        raw = bytes(raw)
+        lines = raw.splitlines(keepends=True)
+        cached = self._verified_prefix(path, raw, expected_seq_start)
+        if cached is None:
+            events: list[SessionEvent] = []
+            valid_offset = 0
+            first_line = 0
+        else:
+            events = list(cached.events)
+            valid_offset = cached.size
+            first_line = cached.line_count
+        for index in range(first_line, len(lines)):
+            raw_line = lines[index]
             line = raw_line[:-1] if raw_line.endswith(b"\n") else raw_line
             try:
                 value = _json_load_no_duplicates(line)
@@ -966,7 +996,37 @@ class LocalSessionEventStore:
                     details={"line": index + 1},
                 )
                 raise CorruptSessionLog(f"invalid event at line {index + 1} in {path}: {exc}") from exc
+        self._remember_verified_prefix(path, raw, valid_offset, events)
         return events, valid_offset
+
+    def _verified_prefix(
+        self, path: Path, raw: bytes, expected_seq_start: int
+    ) -> _VerifiedPrefix | None:
+        """Return the cached verified prefix when the file's leading bytes are unchanged."""
+        with self._verified_prefix_lock:
+            cached = self._verified_prefixes.get(path)
+        if cached is None or cached.size > len(raw) or not cached.events:
+            return None
+        if cached.events[0].seq != expected_seq_start:
+            return None
+        digest = "sha256:" + hashlib.sha256(raw[:cached.size]).hexdigest()
+        return cached if digest == cached.digest else None
+
+    def _remember_verified_prefix(
+        self, path: Path, raw: bytes, valid_offset: int, events: list[SessionEvent]
+    ) -> None:
+        if not events or valid_offset > len(raw):
+            return
+        prefix = _VerifiedPrefix(
+            size=valid_offset,
+            digest="sha256:" + hashlib.sha256(raw[:valid_offset]).hexdigest(),
+            line_count=len(events),
+            events=tuple(events),
+        )
+        with self._verified_prefix_lock:
+            if path not in self._verified_prefixes and len(self._verified_prefixes) >= _VERIFIED_PREFIX_CACHE_LIMIT:
+                self._verified_prefixes.pop(next(iter(self._verified_prefixes)))
+            self._verified_prefixes[path] = prefix
 
     def _read_session(
         self,
@@ -1083,6 +1143,10 @@ class LocalSessionEventStore:
         idempotency_index = {
             f"{header.idempotency_scope}:{header.idempotency_key}": header.seq,
         }
+        counts = {
+            "tool_plans": {}, "tool_starts": {}, "tool_results": set(),
+            "delivery_starts": {}, "delivery_results": set(),
+        }
         for event in events[1:]:
             if event.session_id != header.session_id:
                 raise CorruptSessionLog(f"session mismatch at seq {event.seq}")
@@ -1105,7 +1169,8 @@ class LocalSessionEventStore:
                     raise CorruptSessionLog(f"invalid branch activation at seq {event.seq}")
                 active_branch = activated
 
-            self._validate_event_relationship(event, by_seq, events[: event.seq - 1])
+            self._validate_event_relationship(event, by_seq, counts)
+            self._count_event_relationship(event, counts)
             heads[event.branch_id] = event.seq
             by_seq[event.seq] = event
             index_key = f"{event.idempotency_scope}:{event.idempotency_key}"
@@ -1126,11 +1191,29 @@ class LocalSessionEventStore:
         )
 
     @staticmethod
+    def _count_event_relationship(event: SessionEvent, counts: dict[str, Any]) -> None:
+        payload = event.payload or {}
+        if event.event_type == "tool/call_planned":
+            key = str(payload.get("operation_id") or "")
+            counts["tool_plans"][key] = counts["tool_plans"].get(key, 0) + 1
+        elif event.event_type == "tool/call_started":
+            key = str(payload.get("operation_id") or "")
+            counts["tool_starts"][key] = counts["tool_starts"].get(key, 0) + 1
+        elif event.event_type == "tool/result":
+            counts["tool_results"].add(str(payload.get("operation_id") or ""))
+        elif event.event_type == "delivery/started":
+            key = _relationship_key(payload.get("delivery_planned_seq"))
+            counts["delivery_starts"][key] = counts["delivery_starts"].get(key, 0) + 1
+        elif event.event_type == "delivery/result":
+            counts["delivery_results"].add(_relationship_key(payload.get("delivery_planned_seq")))
+
+    @staticmethod
     def _validate_event_relationship(
         event: SessionEvent,
         by_seq: dict[int, SessionEvent],
-        earlier: list[SessionEvent],
+        counts: dict[str, Any],
     ) -> None:
+        """counts tallies the already validated events that precede `event`."""
         payload = event.payload or {}
         if event.event_type in {"assistant/message", "assistant/attempt"}:
             request = by_seq.get(payload.get("model_request_seq"))
@@ -1155,27 +1238,13 @@ class LocalSessionEventStore:
                 raise CorruptSessionLog("tool plan has invalid effect_class")
         elif event.event_type in {"tool/call_started", "tool/result"}:
             operation_id = str(payload.get("operation_id") or "")
-            plans = [
-                item for item in earlier
-                if item.event_type == "tool/call_planned"
-                and str((item.payload or {}).get("operation_id") or "") == operation_id
-            ]
-            if len(plans) != 1:
+            starts = counts["tool_starts"].get(operation_id, 0)
+            if counts["tool_plans"].get(operation_id, 0) != 1:
                 raise CorruptSessionLog(f"{event.event_type} references invalid tool plan")
-            starts = [
-                item for item in earlier
-                if item.event_type == "tool/call_started"
-                and str((item.payload or {}).get("operation_id") or "") == operation_id
-            ]
-            results = [
-                item for item in earlier
-                if item.event_type == "tool/result"
-                and str((item.payload or {}).get("operation_id") or "") == operation_id
-            ]
-            if results:
+            if operation_id in counts["tool_results"]:
                 raise CorruptSessionLog("tool call already has a terminal result")
             if event.event_type == "tool/call_started":
-                if int(payload.get("attempt_no") or 0) != len(starts) + 1:
+                if int(payload.get("attempt_no") or 0) != starts + 1:
                     raise CorruptSessionLog("tool attempt number is not contiguous")
             else:
                 status = str(payload.get("status") or "")
@@ -1199,20 +1268,12 @@ class LocalSessionEventStore:
             planned = by_seq.get(planned_seq)
             if planned is None or planned.event_type != "delivery/planned":
                 raise CorruptSessionLog(f"{event.event_type} references invalid delivery plan")
-            starts = [
-                item for item in earlier
-                if item.event_type == "delivery/started"
-                and (item.payload or {}).get("delivery_planned_seq") == planned_seq
-            ]
-            results = [
-                item for item in earlier
-                if item.event_type == "delivery/result"
-                and (item.payload or {}).get("delivery_planned_seq") == planned_seq
-            ]
-            if results:
+            planned_key = _relationship_key(planned_seq)
+            starts = counts["delivery_starts"].get(planned_key, 0)
+            if planned_key in counts["delivery_results"]:
                 raise CorruptSessionLog("delivery already has a terminal result")
             if event.event_type == "delivery/started":
-                if int(payload.get("attempt_no") or 0) != len(starts) + 1:
+                if int(payload.get("attempt_no") or 0) != starts + 1:
                     raise CorruptSessionLog("delivery attempt number is not contiguous")
             else:
                 status = str(payload.get("status") or "")

@@ -13,6 +13,7 @@ class ToolContext:
     request_id: str
     operation_id: str = ""
     turn_user_seq: int = 0
+    user_text: str = ""
     conversation_scope: Any | None = None
     event_store: Any | None = None
     storage: Any | None = None

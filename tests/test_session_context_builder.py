@@ -282,3 +282,105 @@ def test_context_keeps_aborted_turn_when_local_reply_was_delivered(tmp_path: Pat
     )
 
     assert [message.content for message in built.messages] == ["system", "超长问题", "请缩短后重试。"]
+
+
+def _append_analysis_turn(journal: SessionEventJournal, index: int) -> dict:
+    user = journal.append_user_message(
+        text=f"看看 ETH 第{index}轮",
+        transport="feishu",
+        tenant_or_app_id="tenant-a",
+        external_message_id=f"om_analysis_{index}",
+    )
+    call = ToolCall(id=f"call_analysis_{index}", name="analyze_market", arguments={"symbol": "ETHUSDT"})
+    request = journal.append_model_request(
+        request_payload={"model": "test-model", "messages": [], "temperature": 0.2, "tools": []},
+        prompt_version="v1",
+    )
+    assistant = journal.append_assistant_message(
+        model_request_seq=request.seq,
+        message=Message(role="assistant", tool_calls=(call,)),
+        provider_response_id=f"response_analysis_{index}",
+    )
+    planned = journal.append_tool_plan(
+        turn_user_seq=user.seq,
+        assistant_seq=assistant.seq,
+        call=call,
+        tool_version="1",
+        effect_class="idempotent_write",
+    )
+    journal.append_tool_started(operation_id=planned.operation_id, attempt_no=1)
+    result = {
+        "status": "success",
+        "items": [{
+            "symbol": "ETH_USDT",
+            "interval": "4h",
+            "status": "success",
+            "analysis": {
+                "current_price": 100.0 + index,
+                "ma_alignment": "bearish",
+                "recent_candles": [
+                    {
+                        "open": 100.0 + index, "high": 101.0 + index, "low": 99.0 + index,
+                        "close": 100.0 + index, "volume": 1200.0 + offset, "volume_ratio": 1.5,
+                        "change_pct": 0.4, "event": "内包整理",
+                    }
+                    for offset in range(40)
+                ],
+                "level_zones_v1": {
+                    "resistance_zones": [{"low": 110.0, "high": 112.0, "touches": 9}],
+                    "support_zones": [{"low": 90.0, "high": 92.0, "touches": 4}],
+                },
+            },
+        }],
+    }
+    journal.append_tool_result(
+        operation_id=planned.operation_id,
+        provider_tool_call_id=call.id,
+        tool_name="analyze_market",
+        status="succeeded",
+        result=result,
+    )
+    final_request = journal.append_model_request(
+        request_payload={"model": "test-model", "messages": [], "temperature": 0.2, "tools": []},
+        prompt_version="v1",
+    )
+    journal.append_assistant_message(
+        model_request_seq=final_request.seq,
+        message=Message(role="assistant", content=f"第{index}轮回复。"),
+        provider_response_id=f"response_final_{index}",
+    )
+    return result
+
+
+def test_context_builder_keeps_full_tool_results_only_for_recent_turns(tmp_path: Path):
+    store, scope, journal = _journal(tmp_path)
+    results = [_append_analysis_turn(journal, index) for index in (1, 2, 3)]
+
+    def tool_payloads(full_result_turns):
+        built = SessionContextBuilder(store).build(
+            scope=scope,
+            session_id=scope.session_id,
+            system_prompt="system",
+            full_result_turns=full_result_turns,
+        )
+        return built, [json.loads(m.content) for m in built.messages if m.role == "tool"]
+
+    complete, complete_payloads = tool_payloads(None)
+    compacted, compacted_payloads = tool_payloads(2)
+
+    assert compacted_payloads[1:] == complete_payloads[1:]
+    older = compacted_payloads[0]
+    analysis = older["items"][0]["analysis"]
+    assert older["_note"]
+    assert older["items"][0]["symbol"] == "ETH_USDT"
+    assert analysis["current_price"] == 101.0
+    assert analysis["level_zones_v1"] == {
+        "resistance_zones": [{"low": 110.0, "high": 112.0}],
+        "support_zones": [{"low": 90.0, "high": 92.0}],
+    }
+    assert "recent_candles" not in analysis
+    assert [m.content for m in compacted.messages if m.role in ("user", "assistant")] == [
+        m.content for m in complete.messages if m.role in ("user", "assistant")
+    ]
+    assert [m.role for m in compacted.messages] == [m.role for m in complete.messages]
+    assert compacted.estimated_tokens < complete.estimated_tokens

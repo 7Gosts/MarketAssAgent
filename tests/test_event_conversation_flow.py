@@ -7,7 +7,7 @@ import pytest
 
 from application.services.conversation_service import ConversationService
 from core.agent import MarketReActAgent
-from core.llm_client import LLMResponse
+from core.llm_client import LLMClientError, LLMResponse
 from core.message_protocol import Message, ToolCall
 from infrastructure.memory.event_store import LocalSessionEventStore
 from infrastructure.memory.session_journal import SessionEventJournal
@@ -291,6 +291,62 @@ def test_context_overflow_reply_is_persisted_and_deliverable(tmp_path: Path, mon
         "delivery/planned",
         "delivery/started",
     ]
+
+
+class _FailingLLM(_FinalAnswerLLM):
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+
+    async def complete(self, *, messages, tools, max_tokens=None):
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    "error, reason, reply_part",
+    [
+        (LLMClientError("LLM HTTP 402: Budget exceeded", status_code=402), "provider_error", "额度不足或被限流"),
+        (LLMClientError("LLM HTTP 500", status_code=500), "provider_error", "模型服务暂时不可用"),
+        (FileNotFoundError("missing.pem"), "local_error", "本次处理失败"),
+    ],
+)
+def test_failed_turn_replies_with_reason_and_is_deliverable(tmp_path: Path, error, reason, reply_part):
+    agent = MarketReActAgent(llm=_FailingLLM(error))
+    store = LocalSessionEventStore(tmp_path)
+    service = ConversationService(agent=agent, event_store=store)
+
+    envelope = asyncio.run(service.run(text="看看 ETH", session_id="ignored", extra_meta=_meta()))
+
+    assert envelope.meta["aborted"] is True
+    assert envelope.meta["abort_reason"] == reason
+    assert reply_part in envelope.reply_text
+    assert envelope.pending_delivery
+    assert service.begin_delivery(
+        envelope,
+        transport="feishu",
+        tenant_or_app_id="tenant-a",
+        destination="ou_alice",
+    ) is True
+
+
+def test_failed_background_notification_is_retried_without_local_reply(tmp_path: Path):
+    agent = MarketReActAgent(llm=_FailingLLM(LLMClientError("LLM HTTP 503", status_code=503)))
+    store = LocalSessionEventStore(tmp_path)
+    service = ConversationService(agent=agent, event_store=store)
+
+    with pytest.raises(LLMClientError):
+        asyncio.run(service.run(
+            text="【后台计划监控事件，非用户原话】",
+            session_id="ignored",
+            extra_meta={**_meta(), "background_notification": True},
+        ))
+
+    scope = service._event_scope(session_id="ignored", extra_meta=_meta())
+    events = store.read_branch(scope=scope, session_id=scope.session_id)
+    event_types = [event.event_type for event in events]
+    assert "assistant/local_message" not in event_types
+    assert event_types[-1] == "turn/aborted"
+    assert events[-1].payload["reason"] == "provider_error"
 
 
 def test_duplicate_inbound_does_not_retry_an_indeterminate_tool(tmp_path: Path):

@@ -448,11 +448,11 @@ def _fetch_stock_akshare_kline(symbol: str, interval: str, limit: int = 200, mar
 
     try:
         if market_name == "a_share":
-            df = ak.stock_zh_a_daily(symbol=_to_akshare_a_symbol(symbol), adjust="")
+            df = ak.stock_zh_a_hist_sina(symbol=_to_akshare_a_symbol(symbol), adjust="")
         elif market_name == "us_equity":
-            df = ak.stock_us_daily(symbol=_to_akshare_us_symbol(symbol), adjust="")
+            df = ak.stock_us_hist_sina(symbol=_to_akshare_us_symbol(symbol), adjust="")
         elif market_name == "hk_equity":
-            df = ak.stock_hk_daily(symbol=_to_akshare_hk_symbol(symbol), adjust="")
+            df = ak.stock_hk_hist_sina(symbol=_to_akshare_hk_symbol(symbol), adjust="")
         else:
             return {"error": f"AKShare 暂不支持的股票市场: {market_name}", "status": "error"}
     except Exception as e:
@@ -687,7 +687,7 @@ def _fetch_au0_akshare_kline(interval: str = "1d", limit: int = 200) -> dict[str
         if iv == "1d":
             df = ak.futures_zh_daily_sina(symbol="AU0")
         elif iv == "60m":
-            df = ak.futures_zh_minute_sina(symbol="AU0", period="60")
+            df = ak.futures_zh_min_sina(symbol="AU0", period="60")
         else:
             logger.warning("[AKShare] 不支持的黄金周期 %s，回退到日线", interval)
             df = ak.futures_zh_daily_sina(symbol="AU0")

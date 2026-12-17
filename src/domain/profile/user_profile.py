@@ -77,7 +77,9 @@ def get_user_profile(storage_key: str) -> dict[str, Any]:
 
     try:
         profile = _run_async(api.get_user_profile(storage_key))
-        return {"storage_key": storage_key, "exists": True, "profile": profile.model_dump(mode="json")}
+        # 没有写入记录时 profile 是默认值，不能当作用户设定使用。
+        exists = bool(_run_async(api.has_user_profile(storage_key)))
+        return {"storage_key": storage_key, "exists": exists, "profile": profile.model_dump(mode="json")}
     except Exception as e:
         return {"storage_key": storage_key, "exists": False, "error": str(e)}
 

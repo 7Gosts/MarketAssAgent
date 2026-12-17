@@ -51,6 +51,11 @@ def test_start_plan_monitor_is_idempotent_and_does_not_create_an_order(monkeypat
         event = session.query(JournalEvent).filter_by(event_type="plan_monitor_created").one()
         assert event.idea_id == first["plan_id"]
         assert first["entry_zone"] == [2267, 2282]
+        assert first["trigger_rule"] == (
+            "做空反抽确认：①至少一根15m K线收盘价低于观察区下沿 2267；"
+            "②之后一根K线的前收仍低于 2267，且最高价触及观察区 2267–2282；"
+            "③该触区K线或之后的K线收盘价低于 2267 时触发。"
+        )
         assert first["interval"] == "15m"
         idea = session.query(JournalIdea).one()
         assert idea.valid_until - idea.created_at == timedelta(hours=8)
@@ -95,6 +100,7 @@ def test_new_plan_can_use_72_hours_and_4h_without_replacing_existing_plan(monkey
     assert second["plan_id"] == "P00002"
     assert second["interval"] == "4h"
     assert second["condition"] == "zone_breakout"
+    assert "不等待之后的反抽" in second["trigger_rule"]
     session = TestingSession()
     try:
         ideas = session.query(JournalIdea).order_by(JournalIdea.created_at, JournalIdea.id).all()
@@ -237,10 +243,111 @@ def test_plan_monitor_cancellation_is_scoped_to_its_session(monkeypatch, tmp_pat
         valid_hours=8,
     )
 
-    assert tracking.cancel_plan_monitor(session_id="other_session", plan_id=plan["plan_id"])["status"] == "not_found"
-    assert tracking.cancel_plan_monitor(session_id="sess_1", plan_id=plan["plan_id"])["status"] == "cancelled"
+    assert tracking.cancel_plan_monitor(
+        session_id="other_session",
+        plan_id=plan["plan_id"],
+        user_instruction=f"请取消提醒 {plan['plan_id']}",
+    )["status"] == "not_found"
+    assert tracking.cancel_plan_monitor(
+        session_id="sess_1",
+        plan_id=plan["plan_id"],
+        user_instruction=f"请取消提醒 {plan['plan_id']}",
+    )["status"] == "cancelled"
     status = tracking.get_plan_monitors(session_id="sess_1")
     assert status["items"][0]["status"] == "cancelled"
+
+
+def test_questioning_plan_does_not_cancel_it_without_explicit_user_instruction(monkeypatch, tmp_path: Path):
+    TestingSession = _database(monkeypatch, tmp_path)
+    scope = ConversationScope(
+        transport="feishu",
+        tenant_id="tenant_1",
+        visibility_scope="private",
+        visibility_scope_id="ou_user_1",
+        actor_id="ou_user_1",
+    )
+    plan = tracking.start_plan_monitor(
+        session_id="sess_1",
+        request_id="req_1",
+        scope=scope,
+        symbol="ETH_USDT",
+        direction="short",
+        entry_zone_low=1652.32,
+        entry_zone_high=1654.32,
+        interval="1h",
+    )
+
+    result = tracking.cancel_plan_monitor(
+        session_id="sess_1",
+        plan_id=plan["plan_id"],
+        user_instruction="ETH现价1660.97，这个设置不合理吧？",
+    )
+
+    assert result["status"] == "confirmation_required"
+    session = TestingSession()
+    try:
+        idea = session.query(JournalIdea).filter_by(idea_id=plan["plan_id"]).one()
+        assert idea.meta_json["plan_monitor"]["status"] == "active"
+        assert session.query(JournalEvent).filter_by(event_type="plan_monitor_cancelled").count() == 0
+    finally:
+        session.close()
+
+
+def test_negated_or_ambiguous_cancel_language_is_not_authorization():
+    for text in (
+        "这个计划不合理吧？",
+        "不需要取消提醒",
+        "要不要取消这个提醒？",
+        "帮我解释一下为什么这个提醒这样设置",
+        "请取消提醒后告诉我为什么这个计划不合理",
+    ):
+        assert tracking._user_explicitly_requests_cancel(text, "P00013") is False
+
+
+def test_direct_cancel_command_with_plan_id_is_authorized():
+    assert tracking._user_explicitly_requests_cancel("请取消提醒 P00013", "P00013") is True
+    assert tracking._user_explicitly_requests_cancel("请取消这个提醒", "P00013") is True
+    assert tracking._user_explicitly_requests_cancel("请停止监控 P00013", "P00013") is True
+    assert tracking._user_explicitly_requests_cancel("麻烦把计划 P00013 关掉。", "P00013") is True
+    assert tracking._user_explicitly_requests_cancel("先取消 P00013 再解释", "P00013") is False
+    assert tracking._user_explicitly_requests_cancel("请取消提醒 P00014", "P00013") is False
+
+
+def test_zone_reclaim_triggers_only_when_previous_close_is_beyond_zone():
+    result = tracking.evaluate_zone_reclaim(
+        direction="short",
+        zone_low=1652.32,
+        zone_high=1654.32,
+        already_touched=False,
+        previous_close=1660.97,
+        candles=[
+            {"high": 1661.0, "low": 1650.0, "close": 1651.8},
+            {"high": 1654.0, "low": 1649.8, "close": 1652.0},
+        ],
+    )
+
+    assert result["triggered"] is True
+    assert result["candle"]["close"] == 1652.0
+
+    no_break_then_retest = tracking.evaluate_zone_reclaim(
+        direction="short",
+        zone_low=1652.32,
+        zone_high=1654.32,
+        already_touched=False,
+        previous_close=1660.97,
+        candles=[{"high": 1654.0, "low": 1650.0, "close": 1652.0}],
+    )
+    assert no_break_then_retest["triggered"] is False
+
+    waiting_for_retest = tracking.evaluate_zone_reclaim(
+        direction="short",
+        zone_low=1652.32,
+        zone_high=1654.32,
+        already_touched=False,
+        previous_close=1651.8,
+        candles=[{"high": 1651.9, "low": 1649.0, "close": 1650.5}],
+    )
+    assert waiting_for_retest["triggered"] is False
 
 
 def test_monitor_notifies_once_after_zone_touch_and_rejection(monkeypatch, tmp_path: Path):
@@ -376,6 +483,7 @@ def test_breakout_monitor_notifies_on_close_above_zone_from_inside(monkeypatch, 
     event = tracking.build_plan_monitor_event(plan, candle)
     assert "前一根收盘 105" in event
     assert "本根收盘 111 并上破观察区上沿 110" in event
+    assert "前一根已收线15m K线收盘价不高于观察区上沿 110" in event
 
     session = TestingSession()
     try:

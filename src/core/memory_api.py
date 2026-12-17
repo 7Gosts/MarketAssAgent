@@ -23,6 +23,9 @@ class MemoryAPI(Protocol):
     async def get_user_profile(self, user_id: str) -> UserProfile:
         ...
 
+    async def has_user_profile(self, user_id: str) -> bool:
+        ...
+
     async def update_user_profile(
         self,
         profile: UserProfile,
@@ -59,6 +62,13 @@ class DefaultMemoryAPI:
             except Exception:
                 pass
         return UserProfile(user_id=user_id)
+
+    async def has_user_profile(self, user_id: str) -> bool:
+        fact = self.store.get_latest_fact(
+            thread_id=f"user_profile_{user_id}",
+            fact_type="user_profile",
+        )
+        return bool(fact and fact.payload)
 
     async def update_user_profile(
         self,

@@ -49,3 +49,5 @@ agent_context:
   context_window_tokens: 65536
   reserve_tokens: 16384
   recent_fraction: 0.30
+  # 最近多少个用户轮次保留完整工具结果；更早轮次的大体积结果只保留关键字段。
+  full_result_turns: 2

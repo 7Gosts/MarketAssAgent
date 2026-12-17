@@ -7,6 +7,7 @@ import pytest
 
 from core.conversation_scope import ConversationScope
 from core.agent_loop import NativeAgentLoop, select_tool_names
+from core.agent import _runtime_system_prompt
 from core.llm_client import LLMClientError, LLMResponse, TokenUsage
 from core.message_protocol import Message, ToolCall
 from core.state import AgentState
@@ -36,6 +37,7 @@ def _state(*, allowed_tools=None) -> AgentState:
         "messages": [Message(role="system", content="system"), Message(role="user", content="status")],
         "session_id": "session_1",
         "request_id": "request_1",
+        "user_text": "status",
         "metadata": {},
         "error": None,
         "allowed_tools": allowed_tools,
@@ -48,6 +50,7 @@ def test_native_loop_executes_tool_and_returns_final_answer() -> None:
     def status(*, symbol: str = "", context: ToolContext):
         captured["session_id"] = context.session_id
         captured["request_id"] = context.request_id
+        captured["user_text"] = context.user_text
         return {"status": "success", "symbol": symbol}
 
     spec = ToolSpec(
@@ -79,7 +82,11 @@ def test_native_loop_executes_tool_and_returns_final_answer() -> None:
     assert len(llm.requests) == 2
     assert llm.requests[0]["tools"][0]["function"]["name"] == "get_journal_status"
     assert llm.requests[1]["messages"][-1].tool_call_id == "call_1"
-    assert captured == {"session_id": "session_1", "request_id": "request_1"}
+    assert captured == {
+        "session_id": "session_1",
+        "request_id": "request_1",
+        "user_text": "status",
+    }
     assert result["recommendation"]["text"] == "订单仍在等待触发。"
     assert result["metadata"]["token_usage"]["total_tokens"] == 8
 
@@ -212,6 +219,19 @@ def test_select_tool_names_keeps_empty_list_compatibility() -> None:
     assert select_tool_names(None, all_names) == all_names
     assert select_tool_names([], all_names) == all_names
     assert select_tool_names(["b", "unknown"], all_names) == {"b"}
+
+
+def test_runtime_prompt_supplies_authoritative_beijing_clock() -> None:
+    from datetime import datetime, timezone
+
+    prompt = _runtime_system_prompt(
+        "base",
+        now=datetime(2026, 12, 2, 3, 41, tzinfo=timezone.utc),
+    )
+
+    assert "当前北京时间：2026-12-02 11:41:00" in prompt
+    assert "Asia/Shanghai，UTC+08:00" in prompt
+    assert "不要把行情时间戳" in prompt
 
 
 @pytest.mark.parametrize("overflow", ["local_budget", "provider", "provider_twice"])
