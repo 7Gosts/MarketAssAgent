@@ -38,3 +38,4 @@ class MarketFacts(BaseModel):
     requested_symbol: str | None = None
     resolution: dict[str, Any] | None = None
     request_key: str | None = None
+    higher_timeframe: dict[str, Any] | None = None

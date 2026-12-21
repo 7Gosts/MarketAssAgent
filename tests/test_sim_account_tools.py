@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from core.asset_catalog import clear_asset_catalog_cache
+import tools.plan_tracking as plan_tracking
 import infrastructure.persistence.paper_trading_repository as repo_module
 from infrastructure.persistence.models import Base
 from tools.sim_account import (
@@ -14,6 +16,12 @@ from tools.sim_account import (
     prepare_simulated_order,
     simulate_open_position,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_daily_fetch(monkeypatch):
+    """开模拟单时会请求日线以标注类型；测试不访问网络。"""
+    monkeypatch.setattr(plan_tracking, "fetch_market_data", lambda **_: {"status": "error"})
 
 
 def _write_crypto_market_config(path: Path) -> None:
@@ -299,3 +307,33 @@ def test_simulate_open_position_blocks_natural_language_asset_before_write(monke
     assert status["total_pending"] == 0
 
     clear_asset_catalog_cache()
+
+
+def test_take_profit_is_required_only_for_fixed_target_orders(monkeypatch, tmp_path: Path):
+    db_path = tmp_path / "sim_exit_style.sqlite3"
+    engine = create_engine(f"sqlite:///{db_path}")
+    TestingSession = sessionmaker(bind=engine)
+    Base.metadata.create_all(bind=engine)
+    monkeypatch.setattr(repo_module, "get_session", lambda: TestingSession())
+    from tests.test_plan_tracking import _daily_payload
+
+    order = {"session_id": "feishu_exit_style", "symbol": "ETH_USDT", "direction": "long", "entry_price": 100.0, "stop_loss": 90.0}
+
+    # 逆势订单默认用固定止盈，不填止盈时要求补充。
+    counter = simulate_open_position(**{**order, "daily_fetcher": lambda **_: _daily_payload("short"), "take_profit": None})
+    assert counter["status"] == "clarify"
+    assert counter["missing_fields"] == ["take_profit"]
+
+    trailing = simulate_open_position(**{
+        **order, "daily_fetcher": lambda **_: _daily_payload("short"), "exit_style": "trailing_stop",
+    })
+    assert trailing["status"] == "success"
+    assert trailing["exit_style"] == "trailing_stop"
+    assert trailing["take_profit"] is None
+
+    # 使用跟踪止损但填写了止盈时，价格关系仍然要校验。
+    wrong_target = prepare_simulated_order(**{
+        **{key: value for key, value in order.items() if key != "symbol"}, "asset_text": "ETH_USDT",
+        "exit_style": "trailing_stop", "take_profit": 95.0,
+    })
+    assert wrong_target["status"] == "invalid"

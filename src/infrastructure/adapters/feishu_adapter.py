@@ -319,6 +319,21 @@ class FeishuAdapter:
             },
         )
 
+    async def send_notification(
+        self,
+        *,
+        text: str,
+        receive_id: str,
+        receive_id_type: str,
+    ) -> Dict[str, Any]:
+        """发送固定文字的后台通知，不经过模型，也不写入会话记录；失败时返回非 0 的 code。"""
+        try:
+            await self._send_text_message(text, receive_id, receive_id_type)
+        except Exception as e:
+            logger.exception("[FeishuAdapter] 后台通知发送失败 receive_id=%s", _display_id(receive_id))
+            return {"code": -1, "msg": str(e)}
+        return {"code": 0, "msg": "success"}
+
     async def handle_plan_monitor_event(
         self,
         *,

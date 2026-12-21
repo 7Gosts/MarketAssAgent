@@ -134,6 +134,7 @@ def _build_specs() -> list[ToolSpec]:
             **kwargs,
             session_id=context.session_id,
             request_id=context.operation_id or context.request_id,
+            scope=context.conversation_scope,
         )
 
     def cancel_order_with_context(*, context: ToolContext, **kwargs: Any) -> Any:
@@ -189,7 +190,11 @@ def _build_specs() -> list[ToolSpec]:
         "direction": _string("交易方向", enum=["long", "short"]),
         "entry_price": _number("入场或触发价格"),
         "stop_loss": _number("止损价格"),
-        "take_profit": _number("止盈价格"),
+        "take_profit": _number("止盈价格；退出方式为 fixed_target 时必填"),
+        "exit_style": _string(
+            "退出方式：trailing_stop 按日线 ATR 跟踪止损，fixed_target 固定止盈",
+            enum=["trailing_stop", "fixed_target"],
+        ),
         "position_size": _number("正数仓位数量"),
         "interval": _string("订单观察周期"),
         "source_snapshot_id": _string("来源分析快照 ID"),
@@ -203,7 +208,11 @@ def _build_specs() -> list[ToolSpec]:
     return [
         ToolSpec(
             name="analyze_market",
-            description="统一行情分析入口，返回类型稳定的行情事实。",
+            description=(
+                "统一行情分析入口，返回类型稳定的行情事实。"
+                "请求 1d 时，analysis 里包含 higher_timeframe：日线 55 根通道的方向 direction、"
+                "通道上下沿 channel_high/channel_low 和日线 ATR atr，用于判断计划是顺势还是逆势。"
+            ),
             parameters=_object_schema({
                 **symbol_interval,
                 "force_refresh": _boolean("是否强制刷新"),
@@ -291,7 +300,7 @@ def _build_specs() -> list[ToolSpec]:
             description="解析并校验模拟订单草稿，不写入账本。",
             parameters=_object_schema(
                 prepare_properties,
-                required=["asset_text", "direction", "entry_price", "stop_loss", "take_profit"],
+                required=["asset_text", "direction", "entry_price", "stop_loss"],
             ),
             execute=prepare_order_with_context,
             effect_class="pure_query",
@@ -299,10 +308,13 @@ def _build_specs() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="simulate_open_position",
-            description="创建模拟跟踪单并写入正式账本。",
+            description=(
+                "创建模拟跟踪单并写入正式账本。订单类型由程序按方向与日线通道方向是否一致标注（顺势、逆势或未标注），写在返回结果里。"
+                "退出方式未指定时，顺势的加密货币订单使用跟踪止损（可不填止盈），其余使用固定止盈。"
+            ),
             parameters=_object_schema(
                 order_properties,
-                required=["symbol", "direction", "entry_price", "stop_loss", "take_profit"],
+                required=["symbol", "direction", "entry_price", "stop_loss"],
             ),
             execute=create_order_with_context,
             effect_class="idempotent_write",
@@ -329,7 +341,7 @@ def _build_specs() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="get_journal_status",
-            description="查询当前会话的模拟挂单、持仓、关闭订单和事件。",
+            description="查询当前会话的模拟挂单、持仓、关闭订单和事件，以及按类型统计的已平仓成绩 stats_by_plan_type。",
             parameters=_object_schema(symbol_interval),
             execute=journal_with_context,
             effect_class="pure_query",
@@ -338,10 +350,13 @@ def _build_specs() -> list[ToolSpec]:
         ToolSpec(
             name="start_plan_monitor",
             description=(
-                "创建后台入场条件提醒，不创建模拟订单。周期默认15m，可选1h或4h；有效期默认8小时，最长72小时。"
+                "创建后台入场条件提醒，不创建模拟订单。计划类型由程序按方向与日线55根通道方向是否一致标注："
+                "顺势、逆势或未标注；未传周期和有效期时按类型取默认值（顺势4h/72小时，逆势和未标注4h/24小时），"
+                "可选周期为15m、1h、4h，顺势计划还可以用1d；有效期1到72小时。"
                 "触发模式默认为zone_reclaim（触区后收回）；可选zone_breakout（收盘跨越区间边界，允许从区间内部触发）。"
                 "做空zone_reclaim会先等待一根收盘低于下沿，再等待之后触区并重新收于下沿下方；"
-                "做多条件镜像。zone_breakout只提醒首次跨界，不等待反抽/回踩。不监控失效价、止损或止盈。"
+                "做多条件镜像。zone_breakout只提醒首次跨界，不等待反抽/回踩。"
+                "触发提醒由程序附带计划类型、参考入场价、ATR止损参考价和建议名义仓位。本工具只监控入场条件，不监控失效价；计划到期且从未触发时，后台向建立监控的会话发送到期通知。"
             ),
             parameters=_object_schema({
                 "symbol": _string("规范标的代码，例如 ETH_USDT"),
@@ -352,16 +367,8 @@ def _build_specs() -> list[ToolSpec]:
                 },
                 "entry_zone_low": _number("入场观察区下沿"),
                 "entry_zone_high": _number("入场观察区上沿"),
-                "interval": {
-                    **_string("监控K线周期，默认15m", enum=["15m", "1h", "4h"]),
-                    "default": "15m",
-                },
-                "valid_hours": {
-                    **_integer("计划有效小时数，默认8，范围1到72"),
-                    "minimum": 1,
-                    "maximum": 72,
-                    "default": 8,
-                },
+                "interval": _string("监控K线周期；不传时按计划类型取默认值", enum=["15m", "1h", "4h", "1d"]),
+                "valid_hours": {**_integer("计划有效小时数；不传时按计划类型取默认值，范围1到72"), "minimum": 1, "maximum": 72},
             }, required=["symbol", "direction", "entry_zone_low", "entry_zone_high"]),
             execute=start_plan_monitor_with_context,
             effect_class="idempotent_write",

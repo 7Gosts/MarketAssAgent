@@ -256,11 +256,21 @@ def _run_plan_tracker(adapter: FeishuAdapter) -> None:
             receive_id_type=destination["receive_id_type"],
             external_message_id=f"{plan['plan_id']}_trigger_{attempt}",
         )
-        if int(result.get("code", -1)) != 0:
+        # 发送结果未知时按失败处理并在下一轮重试，代价是偶尔可能重复发送。
+        if int(result.get("code", -1)) != 0 or result.get("msg") == "delivery_unknown":
             raise RuntimeError(f"计划提醒会话处理失败: {result}")
 
+    async def send_notice(*, text: str, destination: dict[str, str], message_id: str) -> dict[str, Any]:
+        result = await adapter.send_notification(
+            text=text,
+            receive_id=destination["receive_id"],
+            receive_id_type=destination["receive_id_type"],
+        )
+        logger.info("[FeishuLongconn] 后台通知 message_id=%s result=%s", message_id, result.get("msg"))
+        return result
+
     try:
-        asyncio.run(run_plan_tracker(notifier=notify))
+        asyncio.run(run_plan_tracker(notifier=notify, notice_sender=send_notice))
     except Exception:
         logger.exception("计划跟踪后台任务异常退出")
 

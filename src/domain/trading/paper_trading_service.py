@@ -1,20 +1,45 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from infrastructure.persistence.paper_trading_repository import PaperTradingRepository
+from domain.market.indicators import ATR_STOP_MULTIPLE, _bar_time, closed_klines, wilder_atr
+from infrastructure.persistence.paper_trading_repository import PaperTradingRepository, plan_of
 from tools.market_data import (
     fetch_gate_spot_trades,
     fetch_gate_spot_trades_before,
+    fetch_market_data,
 )
 
 from .reconciliation import decide_price_event_action
 from .types import OrderPriceEvent, OrderTransition
 
+logger = logging.getLogger(__name__)
 TRADE_PAGE_SIZE = 1000
 MAX_BACKFILL_PAGES_PER_CYCLE = 3
+CRYPTO_MARKETS = frozenset({"crypto", "cryptocurrency"})  # 后台按 Gate 现货成交跟踪的市场
+DAILY_PERIOD = timedelta(days=1)
 TRACKING_STATE_KEY = "price_tracking"
+
+
+def _latest_closed_daily_bar(
+    symbol: str,
+    daily_fetcher: Any,
+    *,
+    now: datetime,
+) -> tuple[str, float, float] | None:
+    """返回最新一根已收盘日线的 (开盘时间, 收盘价, ATR)；取不到或数据不足时返回 None。"""
+    try:
+        payload = daily_fetcher(symbol=symbol, interval="1d")
+        closed = closed_klines((payload or {}).get("data") or [], now=now, period=DAILY_PERIOD)
+        bar_time, atr = _bar_time(closed[-1].get("time")), wilder_atr(closed)
+        if bar_time is None or atr is None:
+            return None
+        return bar_time.isoformat(), float(closed[-1]["close"]), atr
+    except Exception:
+        logger.exception("读取日线以更新跟踪止损失败 symbol=%s", symbol)
+        return None
 
 
 class PaperTradingService:
@@ -158,7 +183,7 @@ class PaperTradingService:
             order = bundle.order
             counts["checked"] += 1
             state = self._tracking_state(order)
-            if str(order.market or "").lower() not in {"crypto", "cryptocurrency"}:
+            if str(order.market or "").lower() not in CRYPTO_MARKETS:
                 counts["unchanged"] += 1
                 counts["items"].append({"order_id": order.order_id, "status": "unsupported_market"})
                 continue
@@ -284,6 +309,58 @@ class PaperTradingService:
                     "idea_state": bundle.idea.state,
                     "order_status": order.status,
                 })
+        return counts
+
+    def update_trailing_stops(self, *, daily_fetcher: Any = fetch_market_data) -> dict[str, Any]:
+        """按最新一根已收盘日线的收盘价和 ATR 上移跟踪止损订单的止损价。
+
+        止损只朝盈利方向移动；同一根日线只处理一次。日线取不到时本轮不更新，下一轮再试。
+        """
+        counts: dict[str, Any] = {"checked": 0, "updated": 0, "failed": 0, "items": []}
+        now = datetime.now(timezone.utc)
+        # 同一轮里同一标的只请求一次日线。
+        daily_bars: dict[str, tuple[str, float, float] | None] = {}
+        for bundle in self.repository.list_active_orders(all_sessions=True, release_transaction=True):
+            order = bundle.order
+            plan = plan_of(bundle.idea)
+            if (
+                order.status != "filled"
+                or plan.get("exit_style") != "trailing_stop"
+                or str(order.market or "").lower() not in CRYPTO_MARKETS
+            ):
+                continue
+            counts["checked"] += 1
+            try:
+                if order.symbol not in daily_bars:
+                    daily_bars[order.symbol] = _latest_closed_daily_bar(order.symbol, daily_fetcher, now=now)
+                bar = daily_bars[order.symbol]
+                if bar is None:
+                    raise ValueError("日线数据不可用或不足")
+                bar_time, close, atr = bar
+                trailing_stop = dict(plan.get("trailing_stop") or {})
+                if trailing_stop.get("bar_time") == bar_time:
+                    continue
+                is_long = str(order.side or "").lower() == "long"
+                stop = close - ATR_STOP_MULTIPLE * atr if is_long else close + ATR_STOP_MULTIPLE * atr
+                if order.stop_loss is not None and (stop <= order.stop_loss if is_long else stop >= order.stop_loss):
+                    continue
+                self.repository.update_order_plan(
+                    order_id=order.order_id,
+                    stop_loss=round(stop, 8),
+                    trailing_stop={"bar_time": bar_time, "stop": round(stop, 8)},
+                )
+                counts["updated"] += 1
+                counts["items"].append({
+                    "order_id": order.order_id,
+                    "symbol": order.symbol,
+                    "status": "updated",
+                    "stop_loss": round(stop, 8),
+                    "bar_time": bar_time,
+                })
+            except Exception as exc:
+                logger.warning("更新跟踪止损失败 order_id=%s: %s", order.order_id, exc)
+                counts["failed"] += 1
+                counts["items"].append({"order_id": order.order_id, "status": "error", "message": str(exc)})
         return counts
 
     def cancel_order(

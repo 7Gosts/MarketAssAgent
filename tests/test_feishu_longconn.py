@@ -95,8 +95,14 @@ def test_longconn_runs_shared_plan_tracker_thread_and_notifies_through_adapter(m
     }
     candle = {"time": "2026-11-04T00:00:00+00:00", "high": 2278, "low": 2260, "close": 2270}
 
-    async def run_tracker(*, notifier):
-        await notifier(plan, candle)
+    async def run_tracker(*, notifier, notice_sender):
+        # 发送结果未知按失败处理，下一轮用新的尝试序号重试。
+        for _ in range(2):
+            try:
+                await notifier(plan, candle)
+            except RuntimeError:
+                monitor["notification_attempt"] += 1
+        await notice_sender(text="order notice", destination=monitor["destination"], message_id="T00001_order_filled_1")
 
     monkeypatch.setattr(plan_tracking, "run_plan_tracker", run_tracker)
     monkeypatch.setattr(plan_tracking, "build_plan_monitor_event", lambda _plan, _candle: "monitor event")
@@ -140,6 +146,10 @@ def test_longconn_runs_shared_plan_tracker_thread_and_notifies_through_adapter(m
 
         async def handle_plan_monitor_event(self, **kwargs):
             events.append(("notice", kwargs))
+            return {"code": 0, "msg": "delivery_unknown" if len(events) == 2 else "success"}
+
+        async def send_notification(self, **kwargs):
+            events.append(("fixed", kwargs))
             return {"code": 0}
 
     feishu_longconn.run_feishu_longconn(Adapter())
@@ -150,4 +160,6 @@ def test_longconn_runs_shared_plan_tracker_thread_and_notifies_through_adapter(m
     assert events[1][1]["receive_id"] == "ou_alice"
     assert events[1][1]["receive_id_type"] == "open_id"
     assert events[1][1]["external_message_id"] == "P00001_trigger_1"
-    assert events[2] == ("bot", "started")
+    assert events[2][1]["external_message_id"] == "P00001_trigger_2"
+    assert events[3] == ("fixed", {"text": "order notice", "receive_id": "ou_alice", "receive_id_type": "open_id"})
+    assert events[4] == ("bot", "started")

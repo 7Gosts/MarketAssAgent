@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from config.runtime_config import get_ma_system
+
+CHANNEL_LOOKBACK = 55
+ATR_PERIOD = 22
+ATR_STOP_MULTIPLE = 3.0  # 止损和跟踪止损使用的 ATR 倍数
 
 def _get_ma_config(symbol: str, *, market: str = "") -> dict[str, int]:
     """加密货币使用 crypto 参数，其余资产统一使用 equity 参数。"""
@@ -184,6 +189,84 @@ def _round_price(value: float | None, digits: int = 4) -> float | None:
     if value is None:
         return None
     return round(float(value), digits)
+
+
+def _bar_time(value: Any) -> datetime | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+
+
+def closed_klines(klines: list[dict[str, Any]], *, now: datetime, period: timedelta) -> list[dict[str, Any]]:
+    """返回已收盘的 K 线：开盘时间加一个周期不晚于 now；没有时间字段的行按已收盘处理。"""
+    return [
+        row for row in klines
+        if isinstance(row, dict) and (_bar_time(row.get("time")) is None or _bar_time(row.get("time")) + period <= now)
+    ]
+
+
+def channel_direction(klines: list[dict[str, Any]], lookback: int = CHANNEL_LOOKBACK) -> str | None:
+    """最近一次通道突破的方向：收盘价高于之前 lookback 根的最高价为 long，低于最低价为 short。"""
+    direction = None
+    for index in range(lookback, len(klines)):
+        close = _safe_float(klines[index].get("close", klines[index].get("收盘")))
+        highs = [_safe_float(row.get("high", row.get("最高"))) for row in klines[index - lookback:index]]
+        lows = [_safe_float(row.get("low", row.get("最低"))) for row in klines[index - lookback:index]]
+        if close is None or None in highs or None in lows:
+            continue
+        if close > max(highs):
+            direction = "long"
+        elif close < min(lows):
+            direction = "short"
+    return direction
+
+
+def wilder_atr(klines: list[dict[str, Any]], period: int = ATR_PERIOD) -> float | None:
+    """平均真实波幅（Wilder 平滑）；K 线不足或字段缺失时返回 None。"""
+    if len(klines) < period:
+        return None
+    true_ranges: list[float] = []
+    for index, row in enumerate(klines):
+        high = _safe_float(row.get("high", row.get("最高")))
+        low = _safe_float(row.get("low", row.get("最低")))
+        if high is None or low is None:
+            return None
+        range_ = high - low
+        if index:
+            previous_close = _safe_float(klines[index - 1].get("close", klines[index - 1].get("收盘")))
+            if previous_close is None:
+                return None
+            range_ = max(range_, abs(high - previous_close), abs(low - previous_close))
+        true_ranges.append(range_)
+    atr = sum(true_ranges[1:period]) / (period - 1)
+    for range_ in true_ranges[period:]:
+        atr = (atr * (period - 1) + range_) / period
+    return atr
+
+
+def higher_timeframe_facts(klines: list[dict[str, Any]], *, now: datetime, period: timedelta) -> dict[str, Any] | None:
+    """大周期事实：通道方向、55 根通道上下沿、ATR。只使用已收盘 K 线；数据不足时返回 None。"""
+    closed = closed_klines(klines, now=now, period=period)
+    if len(closed) < CHANNEL_LOOKBACK + 1:
+        return None
+    window = closed[-CHANNEL_LOOKBACK:]
+    highs = [_safe_float(row.get("high", row.get("最高"))) for row in window]
+    lows = [_safe_float(row.get("low", row.get("最低"))) for row in window]
+    atr = wilder_atr(closed)
+    if None in highs or None in lows or atr is None:
+        return None
+    return {
+        "direction": channel_direction(closed),
+        "channel_high": _round_price(max(highs)),
+        "channel_low": _round_price(min(lows)),
+        "atr": _round_price(atr),
+        "lookback": CHANNEL_LOOKBACK,
+    }
 
 
 def _merge_level_candidates(

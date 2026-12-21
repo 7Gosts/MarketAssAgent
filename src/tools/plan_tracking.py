@@ -14,17 +14,32 @@ from core.conversation_scope import ConversationScope
 from infrastructure.persistence.analysis_snapshot_repository import normalize_snapshot_symbol
 from infrastructure.persistence.db import get_session
 from infrastructure.persistence.models import JournalEvent, JournalIdea
+from infrastructure.persistence.paper_trading_repository import plan_of
+from domain.market.indicators import (
+    ATR_PERIOD,
+    ATR_STOP_MULTIPLE,
+    higher_timeframe_facts,
+    wilder_atr,
+)
 from tools.market_data import fetch_market_data
 
 logger = logging.getLogger(__name__)
 POLL_SECONDS = 15 * 60
-DEFAULT_INTERVAL = "15m"
 INTERVAL_DURATIONS = {
     "15m": timedelta(minutes=15),
     "1h": timedelta(hours=1),
     "4h": timedelta(hours=4),
+    "1d": timedelta(days=1),
 }
 MAX_VALID_HOURS = 72
+DAILY_INTERVAL = "1d"
+PLAN_TYPE_LABELS = {"trend": "顺势计划", "counter": "逆势计划", "unlabeled": "未标注计划"}
+# 两类计划的默认参数：顺势与日线方向一致，逆势相反，未标注表示无法判断大周期方向。
+PLAN_TYPE_DEFAULTS = {
+    "trend": {"interval": "4h", "valid_hours": 72, "risk_pct": 1.0},
+    "counter": {"interval": "4h", "valid_hours": 24, "risk_pct": 0.5},
+    "unlabeled": {"interval": "4h", "valid_hours": 24, "risk_pct": 0.5},
+}
 
 
 def _now_utc() -> datetime:
@@ -50,7 +65,7 @@ def _monitor_data(idea: JournalIdea) -> dict[str, Any]:
     return dict((idea.meta_json or {}).get("plan_monitor") or {})
 
 
-def _destination(scope: ConversationScope | None) -> dict[str, str] | None:
+def feishu_destination(scope: ConversationScope | None) -> dict[str, str] | None:
     if scope is None or scope.transport != "feishu":
         return None
     if scope.visibility_scope == "group":
@@ -60,6 +75,34 @@ def _destination(scope: ConversationScope | None) -> dict[str, str] | None:
     if not receive_id:
         return None
     return {"receive_id": receive_id, "receive_id_type": receive_id_type}
+
+
+def classify_plan(direction: str, daily_payload: dict[str, Any] | None, *, now: datetime) -> dict[str, Any]:
+    """按“方向与日线通道方向是否一致”标注类型，并返回大周期事实；取不到方向时标为未标注。"""
+    payload = daily_payload if isinstance(daily_payload, dict) and daily_payload.get("status") == "success" else {}
+    facts = higher_timeframe_facts(payload.get("data") or [], now=now, period=INTERVAL_DURATIONS[DAILY_INTERVAL])
+    trend_direction = str((facts or {}).get("direction") or "") or None
+    if trend_direction is None:
+        plan_type = "unlabeled"
+    elif trend_direction == direction:
+        plan_type = "trend"
+    else:
+        plan_type = "counter"
+    return {"plan_type": plan_type, "trend_direction": trend_direction, "higher_timeframe": facts}
+
+
+def label_by_daily_direction(
+    direction: str,
+    symbol: str,
+    daily_fetcher: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """请求日线并标注类型；日线取不到时标为未标注。"""
+    try:
+        daily_payload = (daily_fetcher or fetch_market_data)(symbol=symbol, interval=DAILY_INTERVAL)
+    except Exception:
+        logger.exception("读取日线以标注类型失败 symbol=%s", symbol)
+        daily_payload = None
+    return classify_plan(direction, daily_payload, now=_now_utc())
 
 
 def start_plan_monitor(
@@ -72,20 +115,24 @@ def start_plan_monitor(
     entry_zone_low: float,
     entry_zone_high: float,
     condition: str = "zone_reclaim",
-    interval: str = DEFAULT_INTERVAL,
-    valid_hours: int = 8,
+    interval: str | None = None,
+    valid_hours: int | None = None,
+    daily_fetcher: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Persist an entry alert. It never creates a paper order."""
-    destination = _destination(scope)
+    """Persist an entry alert. It never creates a paper order.
+
+    计划类型由代码按方向与日线通道方向是否一致标注；未传监控周期和有效期时按类型取默认值。
+    """
+    destination = feishu_destination(scope)
     if destination is None:
         return {"status": "error", "message": "计划提醒目前只支持飞书私聊或群聊。"}
 
     clean_symbol = str(symbol or "").strip().upper().replace("-", "_")
     clean_direction = str(direction or "").strip().lower()
     clean_condition = str(condition or "zone_reclaim").strip().lower()
-    clean_interval = str(interval or DEFAULT_INTERVAL).strip().lower()
     try:
-        low, high, hours = float(entry_zone_low), float(entry_zone_high), int(valid_hours)
+        low, high = float(entry_zone_low), float(entry_zone_high)
+        requested_hours = int(valid_hours) if valid_hours is not None else None
     except (TypeError, ValueError):
         return {"status": "error", "message": "入场区间和有效小时数必须是有效数字。"}
     if (
@@ -99,18 +146,15 @@ def start_plan_monitor(
         return {"status": "error", "message": "标的、方向或入场区间无效。"}
     if clean_condition not in {"zone_reclaim", "zone_breakout"}:
         return {"status": "error", "message": "触发模式支持 zone_reclaim 或 zone_breakout。"}
-    if clean_interval not in INTERVAL_DURATIONS:
-        return {"status": "error", "message": "监控周期支持 15m、1h 或 4h。"}
-    if not 1 <= hours <= MAX_VALID_HOURS:
-        return {"status": "error", "message": "有效期支持 1 到 72 小时。"}
     clean_session = str(session_id or "").strip()
     if not clean_session:
         return {"status": "error", "message": "会话范围缺失，无法创建计划提醒。"}
 
-    now = _now_utc()
+    # 重复请求直接返回已有计划，不重复请求行情。
     session = get_session()
     try:
         clean_request = str(request_id or "").strip()
+        existing = None
         if clean_request:
             existing = (
                 session.query(JournalIdea)
@@ -121,9 +165,27 @@ def start_plan_monitor(
                 .order_by(JournalIdea.id.desc())
                 .first()
             )
-            if existing is not None and _monitor_data(existing):
-                return _plan_view(existing)
+        if existing is not None and _monitor_data(existing):
+            return _plan_view(existing)
+    finally:
+        session.close()
 
+    classified = label_by_daily_direction(clean_direction, clean_symbol, daily_fetcher)
+    plan_type = classified["plan_type"]
+    defaults = PLAN_TYPE_DEFAULTS[plan_type]
+    clean_interval = str(interval or defaults["interval"]).strip().lower()
+    hours = requested_hours if requested_hours is not None else int(defaults["valid_hours"])
+    if clean_interval not in INTERVAL_DURATIONS:
+        return {"status": "error", "message": "监控周期支持 15m、1h、4h 或 1d。"}
+    if clean_interval == DAILY_INTERVAL and plan_type != "trend":
+        return {"status": "error", "message": "日线监控只用于顺势计划，请改用 4h 或更短的周期。"}
+    if not 1 <= hours <= MAX_VALID_HOURS:
+        return {"status": "error", "message": "有效期支持 1 到 72 小时。"}
+
+    now = _now_utc()
+    session = get_session()
+    try:
+        clean_request = str(request_id or "").strip()
         idea = JournalIdea(
             idea_id=f"pending_{uuid.uuid4().hex}",
             session_id=clean_session,
@@ -145,7 +207,11 @@ def start_plan_monitor(
                 "zone_touched": False,
                 "last_entry_bar": "",
                 "destination": destination,
-            "conversation_scope": scope.to_meta(),
+                "conversation_scope": scope.to_meta(),
+                "plan_type": plan_type,
+                "trend_direction": classified["trend_direction"],
+                "higher_timeframe": classified["higher_timeframe"],
+                "risk_pct": defaults["risk_pct"],
             }},
             created_at=now,
             updated_at=now,
@@ -167,6 +233,7 @@ def start_plan_monitor(
                 "interval": clean_interval,
                 "direction": clean_direction,
                 "condition": clean_condition,
+                "plan_type": plan_type,
             },
             created_at=now,
         ))
@@ -303,6 +370,11 @@ def _plan_view(idea: JournalIdea) -> dict[str, Any]:
         "interval": interval,
         "entry_zone": [idea.entry_zone_low, idea.entry_zone_high],
         "valid_until": idea.valid_until.isoformat() if idea.valid_until else None,
+        # 改动之前建立的监控没有类型，按未标注处理。
+        "plan_type": str(monitor.get("plan_type") or "unlabeled"),
+        "plan_type_label": PLAN_TYPE_LABELS.get(str(monitor.get("plan_type") or "unlabeled"), "未标注计划"),
+        "trend_direction": monitor.get("trend_direction"),
+        "risk_pct": monitor.get("risk_pct", PLAN_TYPE_DEFAULTS["unlabeled"]["risk_pct"]),
     }
 
 
@@ -471,8 +543,207 @@ def _save_monitor(
         session.close()
 
 
+def build_trigger_facts(
+    plan: dict[str, Any],
+    *,
+    close: float,
+    monitor_candles: list[dict[str, Any]],
+    market_fetcher: Callable[..., dict[str, Any]],
+    market_cache: dict[tuple[str, str], dict[str, Any]],
+    now: datetime,
+) -> dict[str, Any]:
+    """触发时由程序计算的执行参考：止损参考价、建议名义仓位，以及计划类型。"""
+    monitor = plan["monitor"]
+    plan_type = str(monitor.get("plan_type") or "")
+    short = plan["direction"] == "short"
+    # 顺势计划按日线 ATR 计算止损；改动之前建立的监控没有类型，也需要日线来判断。
+    daily = None
+    if not plan_type or plan_type == "trend":
+        try:
+            cache_key = (plan["symbol"], DAILY_INTERVAL)
+            daily_payload = market_cache.get(cache_key)
+            if daily_payload is None:
+                daily_payload = market_fetcher(symbol=plan["symbol"], interval=DAILY_INTERVAL)
+                market_cache[cache_key] = daily_payload
+            rows = daily_payload.get("data") if daily_payload.get("status") == "success" else []
+            daily = higher_timeframe_facts(rows or [], now=now, period=INTERVAL_DURATIONS[DAILY_INTERVAL])
+        except Exception:
+            logger.exception("读取日线以计算触发执行参考失败 plan_id=%s", plan.get("plan_id"))
+    if not plan_type:
+        # 改动之前建立的监控没有类型：触发时判断一次，取不到方向按未标注处理。
+        trend_direction = str((daily or {}).get("direction") or "")
+        plan_type = (
+            "unlabeled" if not trend_direction
+            else "trend" if trend_direction == plan["direction"] else "counter"
+        )
+        monitor["plan_type"] = plan_type
+        monitor["trend_direction"] = trend_direction or None
+    entry = float(close)
+    risk_pct = float(monitor.get("risk_pct") or PLAN_TYPE_DEFAULTS.get(plan_type, PLAN_TYPE_DEFAULTS["unlabeled"])["risk_pct"])
+    atr, atr_source = None, ""
+    if plan_type == "trend":
+        atr = (daily or {}).get("atr")
+        atr_source = f"日线 {ATR_PERIOD} 根"
+    if atr is None:
+        atr = wilder_atr(monitor_candles)
+        atr_source = f"{plan['interval']} K线 {ATR_PERIOD} 根"
+    facts: dict[str, Any] = {"plan_type": plan_type, "entry": entry, "risk_pct": risk_pct}
+    if atr:
+        stop = entry + ATR_STOP_MULTIPLE * atr if short else entry - ATR_STOP_MULTIPLE * atr
+        if plan_type != "trend":
+            # 逆势和未标注的计划：取观察区另一侧与 ATR 止损中较宽的一个。
+            stop = max(stop, plan["zone_high"]) if short else min(stop, plan["zone_low"])
+        distance_pct = abs(entry - stop) / entry
+        facts.update(
+            atr=atr, atr_source=atr_source, stop=stop, stop_distance_pct=distance_pct,
+            notional_ratio=min(1.0, (risk_pct / 100) / distance_pct),
+        )
+    return facts
+
+
+def _trigger_facts_text(facts: dict[str, Any] | None) -> str:
+    if not facts:
+        return ""
+    plan_type = str(facts.get("plan_type") or "unlabeled")
+    lines = [f"计划类型：{PLAN_TYPE_LABELS.get(plan_type, '未标注计划')}（由程序按方向与日线通道方向是否一致标注）。"]
+    if facts.get("entry") is not None:
+        lines.append(
+            f"参考入场价：{float(facts['entry']):g}（触发K线收盘价；提醒送达可能晚于收盘，"
+            "实际入场后按实际入场价重新计算止损）。"
+        )
+    if facts.get("stop") is not None:
+        rule = "ATR 止损与观察区另一侧中较宽的一个" if plan_type != "trend" else "ATR 止损"
+        lines.append(
+            f"止损参考价：{float(facts['stop']):g}（{rule}；{facts['atr_source']}的 ATR 为 {float(facts['atr']):g}，"
+            f"取 {ATR_STOP_MULTIPLE:g} 倍；距参考入场价 {float(facts['stop_distance_pct']):.2%}）。"
+        )
+        lines.append(
+            f"建议名义仓位：不超过账户资金的 {float(facts['notional_ratio']):.1%}"
+            f"（按单笔风险 {float(facts['risk_pct']):.1%} 除以止损距离计算）。"
+        )
+    if plan_type == "trend":
+        lines.append("失效条件：监控周期的收盘价越过止损参考价。建议持有时间：以周计算，用跟踪止损退出，不设固定止盈。")
+        lines.append("需要说明：这类做法胜率约一半，收益集中在少数交易上，可能较长时间不赚钱。")
+    else:
+        lines.append("失效条件：监控周期的收盘价越过止损参考价。建议持有时间：以小时到天计算，由用户决定何时平仓。")
+        lines.append(
+            "需要说明：无法判断大周期方向。" if plan_type == "unlabeled"
+            else "需要说明：历史回放没有显示出逆势做法有优势。"
+        )
+    return "\n".join(lines) + "\n以上数值由程序计算，是确定事实，直接引用，不要自行计算或改写。\n\n"
+
+
+ORDER_NOTICE_EVENTS = {"order_filled": "成交", "order_closed_sl": "止损平仓", "order_closed_tp": "止盈平仓"}
+
+
+def build_plan_expired_notification(plan: dict[str, Any]) -> str:
+    side = "做多" if plan["direction"] == "long" else "做空"
+    return (
+        f"【计划到期通知】\n计划 {plan['plan_id']}：{plan['symbol']} {side}，"
+        f"入场区间 {plan['zone_low']:g} 到 {plan['zone_high']:g}，已到期，期间没有触发入场条件。"
+    )
+
+
+def build_order_notification(order: Any, plan: dict[str, Any], event_type: str) -> str:
+    """模拟单成交和平仓的固定文字通知。"""
+    side = "做多" if str(order.side).lower() == "long" else "做空"
+    name = f"订单 {order.order_id}：{order.symbol} {side}"
+    if event_type == "order_filled":
+        exit_text = (
+            "退出方式为跟踪止损，止损位随日线收盘上移"
+            if plan.get("exit_style") == "trailing_stop"
+            else f"止盈价 {order.tp1:g}"
+        )
+        return f"【模拟单成交通知】\n{name} 已成交，成交价 {order.filled_price:g}。当前止损价 {order.stop_loss:g}；{exit_text}。"
+    reason = ORDER_NOTICE_EVENTS[event_type]
+    return (
+        f"【模拟单{reason}通知】\n{name} 已平仓，平仓价 {order.closed_price:g}，"
+        f"盈亏 {float(order.realized_pnl_pct):+.2f}%。"
+    )
+
+
+async def _send_fixed_notice(
+    notice_sender: Callable[..., Any] | None,
+    *,
+    text: str,
+    destination: dict[str, str] | None,
+    message_id: str,
+) -> bool:
+    if notice_sender is None or destination is None:
+        logger.error("后台通知无法发送 message_id=%s configured=%s", message_id, notice_sender is not None)
+        return False
+    try:
+        result = await notice_sender(text=text, destination=destination, message_id=message_id)
+    except Exception:
+        logger.exception("后台通知发送失败 message_id=%s", message_id)
+        return False
+    return int(result.get("code", -1)) == 0
+
+
+async def deliver_order_notices(
+    *,
+    changed_items: list[dict[str, Any]],
+    repository: Any,
+    notice_sender: Callable[..., Any] | None,
+) -> dict[str, int]:
+    """为本轮状态有变化的模拟单登记通知，然后发送全部待发送的通知。
+
+    通知先登记再发送，发送成功后才清除；发送失败的通知保留到下一轮重试。
+    """
+    counts = {"sent": 0, "failed": 0}
+    for item in changed_items:
+        events = [event for event in item.get("event_types") or [] if event in ORDER_NOTICE_EVENTS]
+        if not events:
+            continue
+        bundle = repository.get_order_bundle(order_id=item["order_id"])
+        if bundle is not None:
+            repository.update_order_plan(
+                order_id=item["order_id"],
+                pending_notices=[
+                    *plan_of(bundle.idea).get("pending_notices", []),
+                    *[{"event_type": event, "attempt": 1} for event in events],
+                ],
+            )
+
+    # 先读出全部待发送的通知再发送，发送消息期间不占用数据库事务。
+    pending = [
+        (
+            bundle,
+            [
+                notice
+                for notice in plan_of(bundle.idea)["pending_notices"]
+                if notice.get("event_type") in ORDER_NOTICE_EVENTS
+            ],
+        )
+        for bundle in repository.list_orders_with_pending_notices()
+    ]
+    for bundle, notices in pending:
+        order_id = bundle.order.order_id
+        destination = plan_of(bundle.idea).get("destination")
+        while notices and destination is not None:
+            notice = notices[0]
+            event_type = notice["event_type"]
+            sent = await _send_fixed_notice(
+                notice_sender,
+                text=build_order_notification(bundle.order, plan_of(bundle.idea), event_type),
+                destination=destination,
+                message_id=f"{order_id}_{event_type}_{notice['attempt']}",
+            )
+            if not sent:
+                notice["attempt"] = int(notice.get("attempt") or 1) + 1
+                counts["failed"] += 1
+                break
+            notices.pop(0)
+            counts["sent"] += 1
+        # 建立时没有记录会话的订单不发送通知，直接清除。
+        if destination is None:
+            notices.clear()
+        repository.update_order_plan(order_id=order_id, pending_notices=notices)
+    return counts
+
+
 def build_plan_monitor_event(plan: dict[str, Any], candle: dict[str, Any]) -> str:
-    interval = str(plan.get("interval") or DEFAULT_INTERVAL)
+    interval = str(plan.get("interval") or PLAN_TYPE_DEFAULTS["unlabeled"]["interval"])
     direction = "做空" if plan["direction"] == "short" else "做多"
     is_breakout = plan.get("monitor", {}).get("condition") == "zone_breakout"
     threshold = plan["zone_low"] if plan["direction"] == "short" else plan["zone_high"]
@@ -511,7 +782,8 @@ def build_plan_monitor_event(plan: dict[str, Any], candle: dict[str, Any]) -> st
         f"该根最高 {float(candle['high']):g}、最低 {float(candle['low']):g}、"
         f"收盘 {float(candle['close']):g}，K线收盘时间 {bar_time}。"
         f"行情来源：{candle.get('source') or '行情数据接口'}。\n\n"
-        "请结合本会话此前的计划和行情语境，判断它现在是否仍值得关注，并向用户解释。"
+        + _trigger_facts_text(plan.get("monitor", {}).get("trigger_facts"))
+        + "请结合本会话此前的计划和行情语境，判断它现在是否仍值得关注，并向用户解释。"
         "无论结论如何，都要报告程序已检测到的条件和价格事实；不要否认或改写触发事实，"
         "不要声称用户已成交、"
         "不要替用户开单，也不要因这条后台事件自行创建或修改监控计划。"
@@ -548,6 +820,7 @@ async def run_plan_monitor_cycle(
     *, now: datetime | None = None,
     market_fetcher: Callable[..., dict[str, Any]] = fetch_market_data,
     notifier: Callable[..., Any] | None = None,
+    notice_sender: Callable[..., Any] | None = None,
 ) -> dict[str, int]:
     """Check persisted monitors once without holding a DB connection over network I/O."""
     current = (now or _now_utc()).astimezone(timezone.utc)
@@ -586,6 +859,19 @@ async def run_plan_monitor_cycle(
             if valid_until is not None:
                 valid_until = _as_utc(valid_until)
                 if valid_until <= current:
+                    # 一直没有触发的计划到期时先通知，通知送达后才标记为过期；失败则下一轮重试。
+                    attempt = int(monitor.get("expiry_notice_attempt") or 1)
+                    delivered = await _send_fixed_notice(
+                        notice_sender,
+                        text=build_plan_expired_notification(plan),
+                        destination=monitor.get("destination"),
+                        message_id=f"{plan['plan_id']}_expired_{attempt}",
+                    )
+                    if not delivered and monitor.get("destination"):
+                        monitor["expiry_notice_attempt"] = attempt + 1
+                        _save_monitor(plan)
+                        counts["failed"] += 1
+                        continue
                     monitor["status"] = "expired"
                     if _save_monitor(plan, status="expired", event_type="plan_monitor_expired"):
                         counts["expired"] += 1
@@ -652,6 +938,14 @@ async def run_plan_monitor_cycle(
                     ),
                     "source": "Gate.io现货K线" if payload.get("market") == "crypto" else "AKShare K线",
                 }
+                try:
+                    monitor["trigger_facts"] = build_trigger_facts(
+                        plan, close=candle["close"], monitor_candles=all_candles,
+                        market_fetcher=market_fetcher, market_cache=market_cache, now=current,
+                    )
+                except Exception:
+                    logger.exception("计算触发执行参考失败 plan_id=%s", plan["plan_id"])
+                    monitor["trigger_facts"] = {}
                 if not _save_monitor(plan, status="notice_pending"):
                     continue
                 await _deliver_pending_notice(plan, notifier=notifier, counts=counts)
@@ -663,19 +957,33 @@ async def run_plan_monitor_cycle(
     return counts
 
 
-async def run_plan_tracker(*, notifier: Callable[..., Any]) -> None:
+async def run_plan_tracker(*, notifier: Callable[..., Any], notice_sender: Callable[..., Any] | None = None) -> None:
+    """后台轮询：计划提醒、跟踪止损、模拟单价格事件和成交平仓通知。
+
+    notifier 把入场提醒送入原会话由模型组织回复；notice_sender 直接发送固定文字的通知。
+    """
     logger.info("计划跟踪任务已启动，轮询周期=%s 秒", POLL_SECONDS)
     while True:
         try:
-            plan_counts = await run_plan_monitor_cycle(notifier=notifier)
+            plan_counts = await run_plan_monitor_cycle(notifier=notifier, notice_sender=notice_sender)
             from domain.trading.paper_trading_service import PaperTradingService
 
             service = PaperTradingService()
             try:
+                # 先上移跟踪止损，再按价格事件判断平仓。
+                trailing_counts = service.update_trailing_stops()
                 order_counts = service.track_active_orders(all_sessions=True)
+                notice_counts = await deliver_order_notices(
+                    changed_items=order_counts["items"],
+                    repository=service.repository,
+                    notice_sender=notice_sender,
+                )
             finally:
                 service.close()
-            logger.info("计划/模拟订单轮询完成 plans=%s orders=%s", plan_counts, order_counts)
+            logger.info(
+                "计划/模拟订单轮询完成 plans=%s orders=%s trailing=%s notices=%s",
+                plan_counts, order_counts, trailing_counts, notice_counts,
+            )
         except Exception:
             logger.exception("计划/模拟订单轮询失败")
         await asyncio.sleep(max(1, POLL_SECONDS - int(time.time()) % POLL_SECONDS))

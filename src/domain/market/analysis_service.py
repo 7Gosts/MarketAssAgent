@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from config.runtime_config import get_postgres_dsn
@@ -21,6 +21,7 @@ from .indicators import (
     _normalize_key_levels_by_price,
     _round_price,
     _safe_float,
+    higher_timeframe_facts,
 )
 from .structure import (
     _assess_structure_signals,
@@ -761,6 +762,10 @@ def _perform_market_analysis(
         requested_symbol=symbol if resolved_symbol != symbol else None,
         resolution=raw.get("resolution") if isinstance(raw.get("resolution"), dict) else None,
         request_key=item_key,
+        higher_timeframe=(
+            higher_timeframe_facts(klines, now=datetime.now(timezone.utc), period=timedelta(days=1))
+            if interval == "1d" else None
+        ),
     )
 
     return {
