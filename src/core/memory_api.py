@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Literal, Protocol
 
 from core.fact_store import Fact, FactStore
 from core.json_fact_store import JsonFactStore
@@ -14,8 +14,6 @@ ProfileUpdateSource = Literal["user_explicit", "llm_inference", "manual"]
 
 
 class MemoryAPI(Protocol):
-    def recall(self, thread_id: str, query: dict[str, Any], limit: int = 10) -> list[Fact]:
-        ...
 
     def write_fact(self, thread_id: str, fact: Fact) -> str:
         ...
@@ -43,8 +41,6 @@ class DefaultMemoryAPI:
     def __init__(self, store: FactStore):
         self.store = store
 
-    def recall(self, thread_id: str, query: dict[str, Any], limit: int = 10) -> list[Fact]:
-        return self.store.recall(thread_id=thread_id, query=query, limit=limit)
 
     def write_fact(self, thread_id: str, fact: Fact) -> str:
         if not fact.thread_id:
@@ -81,7 +77,7 @@ class DefaultMemoryAPI:
         old_profile = await self.get_user_profile(profile.user_id)
         before_profile = old_profile.model_copy(deep=True)
 
-        # 直接使用新 profile 的非默认值进行覆盖，兼容旧调用方传完整 UserProfile 的方式。
+        # 只用新画像里与默认值不同的字段覆盖原画像，其余字段保持不变。
         for field in UserProfile.model_fields:
             if field in ("user_id", "updated_at", "audit_log"):
                 continue

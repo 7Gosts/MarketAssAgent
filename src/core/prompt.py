@@ -88,8 +88,3 @@ SYSTEM_PROMPT = """
 def get_system_prompt() -> str:
     """返回原生 Agent Loop 使用的系统提示词。"""
     return SYSTEM_PROMPT.strip()
-
-
-def get_prompt() -> str:
-    """兼容旧调用名；新代码使用 get_system_prompt。"""
-    return get_system_prompt()

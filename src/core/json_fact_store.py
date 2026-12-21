@@ -65,8 +65,3 @@ class JsonFactStore:
         with self._lock:
             facts = self._filter_facts(thread_id, {"type": fact_type})
         return facts[0] if facts else None
-
-    def recall(self, thread_id: str, query: dict[str, Any], limit: int = 10) -> list[Fact]:
-        with self._lock:
-            facts = self._filter_facts(thread_id, query)
-        return facts[: max(1, int(limit))]

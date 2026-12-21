@@ -453,7 +453,3 @@ def get_tool_registry() -> ToolRegistry:
     except Exception as exc:
         logger.exception("[registry] tool registration failed: %s", exc)
         raise
-
-
-def get_all_tools() -> list[ToolSpec]:
-    return get_tool_registry().all()

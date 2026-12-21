@@ -212,9 +212,6 @@ class LocalSessionEventStore:
     def healthy(self) -> bool:
         return not self._unhealthy_reason
 
-    @property
-    def unhealthy_reason(self) -> str:
-        return self._unhealthy_reason
 
     def event_path(self, *, scope: ConversationScope, session_id: str) -> Path:
         clean_session = self._validate_session_id(session_id)

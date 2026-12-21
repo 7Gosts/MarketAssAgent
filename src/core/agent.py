@@ -39,11 +39,7 @@ class MarketReActAgent:
         llm: Optional[Any] = None,
         *,
         max_steps: int = 8,
-        checkpointer: Any | None = None,
-        store: Any | None = None,
     ):
-        if checkpointer is not None or store is not None:
-            raise TypeError("checkpointer/store 已移除，请通过 ConversationService 注入 LocalSessionEventStore")
         if llm is None:
             llm = _create_llm_from_config()
         self.llm = llm

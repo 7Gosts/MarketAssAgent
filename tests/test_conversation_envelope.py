@@ -42,7 +42,6 @@ def test_multi_market_payload_sets_symbols_meta():
     }
     result = {
         "messages": [{"role": "tool", "content": json.dumps(tool_payload, ensure_ascii=False)}],
-        "recommendation": {"text": "多标的分析完成。"},
     }
 
     envelope = build_conversation_envelope(
