@@ -14,7 +14,8 @@ from core.conversation_scope import ConversationScope
 from infrastructure.persistence.analysis_snapshot_repository import normalize_snapshot_symbol
 from infrastructure.persistence.db import get_session
 from infrastructure.persistence.models import JournalEvent, JournalIdea
-from infrastructure.persistence.paper_trading_repository import ORDER_NOTICE_EVENTS, plan_of
+from domain.trading.types import ORDER_NOTICE_EVENTS
+from infrastructure.persistence.paper_trading_repository import plan_of
 from domain.market.indicators import (
     ATR_PERIOD,
     ATR_STOP_MULTIPLE,
@@ -77,10 +78,19 @@ def feishu_destination(scope: ConversationScope | None) -> dict[str, str] | None
     return {"receive_id": receive_id, "receive_id_type": receive_id_type}
 
 
-def classify_plan(direction: str, daily_payload: dict[str, Any] | None, *, now: datetime) -> dict[str, Any]:
-    """按“方向与日线通道方向是否一致”标注类型，并返回大周期事实；取不到方向时标为未标注。"""
-    payload = daily_payload if isinstance(daily_payload, dict) and daily_payload.get("status") == "success" else {}
-    facts = higher_timeframe_facts(payload.get("data") or [], now=now, period=INTERVAL_DURATIONS[DAILY_INTERVAL])
+def label_by_daily_direction(
+    direction: str,
+    symbol: str,
+    daily_fetcher: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """请求日线，按“方向与日线通道方向是否一致”标注类型并返回大周期事实；取不到日线方向时标为未标注。"""
+    try:
+        payload = (daily_fetcher or fetch_market_data)(symbol=symbol, interval=DAILY_INTERVAL)
+    except Exception:
+        logger.exception("读取日线以标注类型失败 symbol=%s", symbol)
+        payload = None
+    rows = payload.get("data") or [] if isinstance(payload, dict) and payload.get("status") == "success" else []
+    facts = higher_timeframe_facts(rows, now=_now_utc(), period=INTERVAL_DURATIONS[DAILY_INTERVAL])
     trend_direction = str((facts or {}).get("direction") or "") or None
     if trend_direction is None:
         plan_type = "unlabeled"
@@ -89,20 +99,6 @@ def classify_plan(direction: str, daily_payload: dict[str, Any] | None, *, now: 
     else:
         plan_type = "counter"
     return {"plan_type": plan_type, "trend_direction": trend_direction, "higher_timeframe": facts}
-
-
-def label_by_daily_direction(
-    direction: str,
-    symbol: str,
-    daily_fetcher: Callable[..., dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """请求日线并标注类型；日线取不到时标为未标注。"""
-    try:
-        daily_payload = (daily_fetcher or fetch_market_data)(symbol=symbol, interval=DAILY_INTERVAL)
-    except Exception:
-        logger.exception("读取日线以标注类型失败 symbol=%s", symbol)
-        daily_payload = None
-    return classify_plan(direction, daily_payload, now=_now_utc())
 
 
 def start_plan_monitor(
@@ -354,6 +350,7 @@ def _plan_view(idea: JournalIdea) -> dict[str, Any]:
     high = float(idea.entry_zone_high)
     direction = idea.side
     condition = str(monitor.get("condition") or "zone_reclaim")
+    plan_type = str(monitor.get("plan_type") or "unlabeled")
     return {
         "status": str(monitor.get("status") or "active"),
         "plan_id": idea.idea_id,
@@ -370,9 +367,9 @@ def _plan_view(idea: JournalIdea) -> dict[str, Any]:
         "interval": interval,
         "entry_zone": [idea.entry_zone_low, idea.entry_zone_high],
         "valid_until": idea.valid_until.isoformat() if idea.valid_until else None,
-        # 改动之前建立的监控没有类型，按未标注处理。
-        "plan_type": str(monitor.get("plan_type") or "unlabeled"),
-        "plan_type_label": PLAN_TYPE_LABELS.get(str(monitor.get("plan_type") or "unlabeled"), "未标注计划"),
+        # 没有类型记录的监控按未标注显示。
+        "plan_type": plan_type,
+        "plan_type_label": PLAN_TYPE_LABELS[plan_type],
         "trend_direction": monitor.get("trend_direction"),
         "risk_pct": monitor.get("risk_pct", PLAN_TYPE_DEFAULTS["unlabeled"]["risk_pct"]),
     }
@@ -554,11 +551,10 @@ def build_trigger_facts(
 ) -> dict[str, Any]:
     """触发时由程序计算的执行参考：止损参考价、建议名义仓位，以及计划类型。"""
     monitor = plan["monitor"]
-    plan_type = str(monitor.get("plan_type") or "")
+    plan_type = monitor["plan_type"]
     short = plan["direction"] == "short"
-    # 顺势计划按日线 ATR 计算止损；改动之前建立的监控没有类型，也需要日线来判断。
-    daily = None
-    if not plan_type or plan_type == "trend":
+    daily = None  # 顺势计划的止损按日线 ATR 计算
+    if plan_type == "trend":
         try:
             cache_key = (plan["symbol"], DAILY_INTERVAL)
             daily_payload = market_cache.get(cache_key)
@@ -569,17 +565,8 @@ def build_trigger_facts(
             daily = higher_timeframe_facts(rows or [], now=now, period=INTERVAL_DURATIONS[DAILY_INTERVAL])
         except Exception:
             logger.exception("读取日线以计算触发执行参考失败 plan_id=%s", plan.get("plan_id"))
-    if not plan_type:
-        # 改动之前建立的监控没有类型：触发时判断一次，取不到方向按未标注处理。
-        trend_direction = str((daily or {}).get("direction") or "")
-        plan_type = (
-            "unlabeled" if not trend_direction
-            else "trend" if trend_direction == plan["direction"] else "counter"
-        )
-        monitor["plan_type"] = plan_type
-        monitor["trend_direction"] = trend_direction or None
     entry = float(close)
-    risk_pct = float(monitor.get("risk_pct") or PLAN_TYPE_DEFAULTS.get(plan_type, PLAN_TYPE_DEFAULTS["unlabeled"])["risk_pct"])
+    risk_pct = float(monitor["risk_pct"])
     atr, atr_source = None, ""
     if plan_type == "trend":
         atr = (daily or {}).get("atr")
@@ -604,8 +591,8 @@ def build_trigger_facts(
 def _trigger_facts_text(facts: dict[str, Any] | None) -> str:
     if not facts:
         return ""
-    plan_type = str(facts.get("plan_type") or "unlabeled")
-    lines = [f"计划类型：{PLAN_TYPE_LABELS.get(plan_type, '未标注计划')}（由程序按方向与日线通道方向是否一致标注）。"]
+    plan_type = facts["plan_type"]
+    lines = [f"计划类型：{PLAN_TYPE_LABELS[plan_type]}（由程序按方向与日线通道方向是否一致标注）。"]
     if facts.get("entry") is not None:
         lines.append(
             f"参考入场价：{float(facts['entry']):g}（触发K线收盘价；提醒送达可能晚于收盘，"

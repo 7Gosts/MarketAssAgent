@@ -15,7 +15,11 @@ from typing import Any, Callable, Dict
 
 from core.conversation_scope import ConversationScope
 from domain.trading.paper_trading_service import CRYPTO_MARKETS
-from infrastructure.persistence.paper_trading_repository import plan_of
+from infrastructure.persistence.paper_trading_repository import (
+    CreateTrackedOrderCommand,
+    PaperTradingRepository,
+    plan_of,
+)
 from tools.plan_tracking import PLAN_TYPE_LABELS, feishu_destination, label_by_daily_direction
 
 
@@ -138,6 +142,17 @@ def _resolve_formal_order_symbol(asset_text: str) -> dict[str, Any]:
     }
 
 
+def _unresolved_order(asset_text: str, resolution: dict[str, Any]) -> dict[str, Any]:
+    """标的不唯一或不是正式代码时，返回需要用户确认的结果。"""
+    return {
+        "status": str(resolution.get("status") or "confirm_required"),
+        "asset_text": asset_text,
+        "message": resolution.get("message") or "标的无法解析为正式代码",
+        "candidates": resolution.get("candidates", []),
+        "symbol": resolution.get("symbol"),
+    }
+
+
 def _build_prepared_order(
     *,
     asset_text: str,
@@ -155,17 +170,11 @@ def _build_prepared_order(
     strategy_reason: str,
     exit_style: str | None = None,
 ) -> dict[str, Any]:
+    """校验一份已经解析出正式代码的订单；exit_style 未指定时按固定止盈校验。"""
     trailing_stop = exit_style == "trailing_stop"
     resolution = _resolve_formal_order_symbol(asset_text)
     if resolution.get("status") != "exact_match":
-        return {
-            "status": str(resolution.get("status") or "confirm_required"),
-            "asset_text": asset_text,
-            "message": resolution.get("message") or "标的无法解析为正式代码",
-            "candidates": resolution.get("candidates", []),
-            "symbol": resolution.get("symbol"),
-        }
-
+        return _unresolved_order(asset_text, resolution)
     normalized_direction = _normalize_direction(direction)
     normalized_position_state = _normalize_position_state(position_state)
     entry = _to_float(entry_price)
@@ -361,27 +370,31 @@ def simulate_open_position(
         direction: 方向 (long/short)
         entry_price: 入场价格
         stop_loss: 止损价格
-        take_profit: 第一目标/默认止盈价格；使用跟踪止损时可以不填
-        exit_style: 退出方式，trailing_stop 或 fixed_target；未指定时顺势的加密货币订单用跟踪止损，其余用固定止盈
+        take_profit: 止盈价格；使用跟踪止损时可以不填
         position_size: 仓位数量；例如 ETH 的 0.2，未提供时不记录
         session_id: 会话标识
         position_state: pending 表示等待入场/挂单，open 表示已经开仓/已成交
-        daily_fetcher: 取日线行情的函数，仅用于按代码标注订单类型
+        daily_fetcher: 取日线行情的函数，用于按代码标注订单类型
+        exit_style: 退出方式，trailing_stop 或 fixed_target；未指定时按类型、止盈和市场决定，见返回结果
         scope: 下单时所在的会话，成交和平仓通知发回这个会话
 
     Returns:
-        包含 idea_id / order_id 和确认信息的字典
+        包含 idea_id / order_id、订单类型和退出方式的字典
     """
     try:
-        label = None
         resolution = _resolve_formal_order_symbol(symbol)
-        if exit_style is None and resolution.get("status") == "exact_match":
-            label = label_by_daily_direction(_normalize_direction(direction), symbol, daily_fetcher)
-            is_crypto = str(resolution.get("market") or "").lower() in CRYPTO_MARKETS
-            # 未指定退出方式时：没有填止盈的顺势加密货币订单用跟踪止损；填了止盈的订单按用户给的目标价固定止盈。
+        if resolution.get("status") != "exact_match":
+            return {**_unresolved_order(symbol, resolution), "idea_id": None, "order_id": None, "created": False}
+
+        # 订单类型由程序标注。计划提醒与模拟单互不关联，订单不保存计划编号。
+        label = label_by_daily_direction(_normalize_direction(direction), symbol, daily_fetcher)
+        plan_type = label["plan_type"]
+        is_crypto = str(resolution.get("market") or "").lower() in CRYPTO_MARKETS
+        if exit_style is None:
+            # 没有填止盈的顺势加密货币订单用跟踪止损；填了止盈的订单和其他订单按给定的止盈价退出。
             exit_style = (
                 "trailing_stop"
-                if take_profit is None and label["plan_type"] == "trend" and is_crypto
+                if plan_type == "trend" and is_crypto and _to_float(take_profit) is None
                 else "fixed_target"
             )
         prepared = _build_prepared_order(
@@ -401,73 +414,56 @@ def simulate_open_position(
             exit_style=exit_style,
         )
         if prepared.get("status") != "ready":
-            return {
-                **prepared,
-                "idea_id": None,
-                "order_id": None,
-                "created": False,
-            }
+            return {**prepared, "idea_id": None, "order_id": None, "created": False}
 
-        from infrastructure.persistence.paper_trading_repository import (
-            CreateTrackedOrderCommand,
-            PaperTradingRepository,
-        )
-
-        simulate_args = prepared["simulate_args"]
-        label = label or label_by_daily_direction(simulate_args["direction"], simulate_args["symbol"], daily_fetcher)
-        plan_type = label["plan_type"]
-        plan = {
-            "plan_type": plan_type,
-            "trend_direction": label["trend_direction"],
-            "initial_stop": simulate_args["stop_loss"],
-            "exit_style": simulate_args["exit_style"],
-            # 建立时所在的会话，用于成交和平仓通知；计划监控与模拟单互不关联，这里不保存计划编号。
-            "destination": feishu_destination(scope),
-        }
+        order = prepared["simulate_args"]
         repo = PaperTradingRepository()
-        bundle = repo.create_tracked_order(
-            CreateTrackedOrderCommand(
-                session_id=simulate_args["session_id"],
-                symbol=simulate_args["symbol"],
-                direction=simulate_args["direction"],
-                interval=simulate_args["interval"],
-                request_id=simulate_args["request_id"],
-                source_snapshot_id=simulate_args["source_snapshot_id"],
-                position_state=simulate_args["position_state"],
-                strategy_reason=simulate_args["strategy_reason"],
-                valid_until=simulate_args["valid_until"],
-                entry_price=simulate_args["entry_price"],
-                stop_loss=simulate_args["stop_loss"],
-                take_profit=simulate_args["take_profit"],
-                position_size=simulate_args["position_size"],
+        try:
+            bundle = repo.create_tracked_order(CreateTrackedOrderCommand(
+                session_id=order["session_id"],
+                symbol=order["symbol"],
+                direction=order["direction"],
+                interval=order["interval"],
+                request_id=order["request_id"],
+                source_snapshot_id=order["source_snapshot_id"],
+                position_state=order["position_state"],
+                strategy_reason=order["strategy_reason"],
+                valid_until=order["valid_until"],
+                entry_price=order["entry_price"],
+                stop_loss=order["stop_loss"],
+                take_profit=order["take_profit"],
+                position_size=order["position_size"],
                 market=str(prepared.get("market") or ""),
-                meta={
-                    "asset_text": prepared.get("asset_text"),
-                    "symbol_resolution": prepared.get("resolution"),
+                meta={"asset_text": symbol, "symbol_resolution": resolution},
+                plan={
+                    "plan_type": plan_type,
+                    "trend_direction": label["trend_direction"],
+                    "initial_stop": order["stop_loss"],
+                    "exit_style": order["exit_style"],
+                    # 建立时所在的会话，用于成交和平仓通知。
+                    "destination": feishu_destination(scope),
                 },
-                plan=plan,
-            )
-        )
-        repo.close()
-        if not bundle.created:
-            # 重复请求返回的是已建立的订单，类型和退出方式以订单记录为准。
-            saved_plan = plan_of(bundle.idea)
-            plan_type = saved_plan.get("plan_type") or "unlabeled"
-            plan["exit_style"] = saved_plan.get("exit_style") or "fixed_target"
+            ))
+        finally:
+            repo.close()
+
+        # 重复请求返回的是已建立的订单，类型和退出方式以订单记录为准。
+        saved = plan_of(bundle.idea)
+        plan_type = saved["plan_type"]
         return {
             "status": "success",
             "idea_id": bundle.idea.idea_id,
             "order_id": bundle.order.order_id,
             "order_status": bundle.order.status,
             "idea_state": bundle.idea.state,
-            "position_state": simulate_args["position_state"],
+            "position_state": order["position_state"],
             "created": bundle.created,
             "symbol": bundle.order.symbol,
             "direction": bundle.order.side,
             "plan_type": plan_type,
             "plan_type_label": PLAN_TYPE_LABELS[plan_type],
-            "exit_style": plan["exit_style"],
-            "entry_price": simulate_args["entry_price"],
+            "exit_style": saved["exit_style"],
+            "entry_price": order["entry_price"],
             "stop_loss": bundle.order.stop_loss,
             "take_profit": bundle.order.tp1,
             "position_size": bundle.order.position_size,

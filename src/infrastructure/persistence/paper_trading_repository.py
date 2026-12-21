@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from infrastructure.persistence.analysis_snapshot_repository import normalize_snapshot_symbol
-from domain.trading.types import OrderTransition
+from domain.trading.types import ORDER_NOTICE_EVENTS, OrderTransition
 
 from .db import get_session
 from .models import JournalEvent, JournalIdea, PaperOrder
@@ -45,10 +45,6 @@ def _parse_datetime(value: Any) -> datetime | None:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
-
-
-# 订单状态变化中需要通知用户的事件，以及它们在通知文字里的名称。
-ORDER_NOTICE_EVENTS = {"order_filled": "成交", "order_closed_sl": "止损平仓", "order_closed_tp": "止盈平仓"}
 
 
 def plan_of(idea: JournalIdea) -> dict[str, Any]:

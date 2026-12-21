@@ -104,10 +104,8 @@ def _flat_candles(count: int, *, range_: float) -> list[dict]:
     return [{"high": 100 + range_, "low": 100 - range_, "close": 100} for _ in range(count)]
 
 
-def _plan(plan_type: str | None, *, direction: str = "short", zone_high: float = 101.0) -> dict:
-    monitor = {"risk_pct": tracking.PLAN_TYPE_DEFAULTS[plan_type or "unlabeled"]["risk_pct"]}
-    if plan_type:
-        monitor["plan_type"] = plan_type
+def _plan(plan_type: str, *, direction: str = "short", zone_high: float = 101.0) -> dict:
+    monitor = {"plan_type": plan_type, "risk_pct": tracking.PLAN_TYPE_DEFAULTS[plan_type]["risk_pct"]}
     return {
         "plan_id": "P00001", "symbol": "ETH_USDT", "direction": direction, "interval": "4h",
         "zone_low": 99.0, "zone_high": zone_high, "monitor": monitor,
@@ -154,7 +152,7 @@ def test_trigger_facts_for_counter_plan_use_the_wider_stop_and_monitor_atr():
     assert wider_zone["stop"] == 120
 
 
-def test_trigger_facts_cap_notional_size_and_label_legacy_monitors():
+def test_trigger_facts_cap_notional_size():
     # 止损距离只有 0.3%：按 0.5% 风险算出的仓位超过账户资金，上限取 100%。
     capped = tracking.build_trigger_facts(
         _plan("counter", zone_high=100.2), close=100.0, monitor_candles=_flat_candles(30, range_=0.05),
@@ -162,26 +160,6 @@ def test_trigger_facts_cap_notional_size_and_label_legacy_monitors():
     )
     assert capped["stop_distance_pct"] == pytest.approx(0.003)
     assert capped["notional_ratio"] == 1.0
-
-    # 改动之前建立的监控没有类型：触发时取一次日线判断；取不到时按未标注处理。
-    legacy = _plan(None)
-    calls: list = []
-    facts = tracking.build_trigger_facts(
-        legacy, close=100.0, monitor_candles=_flat_candles(30, range_=2),
-        market_fetcher=_fetcher("short", calls), market_cache={}, now=NOW,
-    )
-    assert facts["plan_type"] == "trend" and legacy["monitor"]["plan_type"] == "trend"
-    assert calls == ["1d"]
-
-    def unavailable(*, symbol, interval):
-        return {"status": "error"}
-
-    legacy = _plan(None)
-    facts = tracking.build_trigger_facts(
-        legacy, close=100.0, monitor_candles=[{"high": 1, "low": 1, "close": 1}],
-        market_fetcher=unavailable, market_cache={}, now=NOW,
-    )
-    assert facts == {"plan_type": "unlabeled", "entry": 100.0, "risk_pct": 0.5}
 
 
 def test_monitor_event_text_reports_program_facts():

@@ -4,7 +4,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from domain.market.indicators import ATR_STOP_MULTIPLE, _bar_time, closed_klines, wilder_atr
+from domain.market.indicators import ATR_STOP_MULTIPLE, bar_time, closed_klines, wilder_atr
 from infrastructure.persistence.paper_trading_repository import PaperTradingRepository, plan_of
 from tools.market_data import (
     fetch_gate_spot_trades,
@@ -33,10 +33,10 @@ def _latest_closed_daily_bar(
     try:
         payload = daily_fetcher(symbol=symbol, interval="1d")
         closed = closed_klines((payload or {}).get("data") or [], now=now, period=DAILY_PERIOD)
-        bar_time, atr = _bar_time(closed[-1].get("time")), wilder_atr(closed)
-        if bar_time is None or atr is None:
+        opened_at, atr = bar_time(closed[-1].get("time")), wilder_atr(closed)
+        if opened_at is None or atr is None:
             return None
-        return bar_time.isoformat(), float(closed[-1]["close"]), atr
+        return opened_at.isoformat(), float(closed[-1]["close"]), atr
     except Exception:
         logger.exception("读取日线以更新跟踪止损失败 symbol=%s", symbol)
         return None

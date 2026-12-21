@@ -5,6 +5,10 @@ from datetime import datetime
 from typing import Any
 
 
+# 订单状态变化中需要通知用户的事件，以及它们在通知文字里的名称。
+ORDER_NOTICE_EVENTS = {"order_filled": "成交", "order_closed_sl": "止损平仓", "order_closed_tp": "止盈平仓"}
+
+
 @dataclass(frozen=True)
 class OrderPriceEvent:
     time: datetime

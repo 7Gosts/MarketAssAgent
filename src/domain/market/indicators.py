@@ -191,7 +191,7 @@ def _round_price(value: float | None, digits: int = 4) -> float | None:
     return round(float(value), digits)
 
 
-def _bar_time(value: Any) -> datetime | None:
+def bar_time(value: Any) -> datetime | None:
     raw = str(value or "").strip()
     if not raw:
         return None
@@ -206,7 +206,7 @@ def closed_klines(klines: list[dict[str, Any]], *, now: datetime, period: timede
     """返回已收盘的 K 线：开盘时间加一个周期不晚于 now；没有时间字段的行按已收盘处理。"""
     return [
         row for row in klines
-        if isinstance(row, dict) and (_bar_time(row.get("time")) is None or _bar_time(row.get("time")) + period <= now)
+        if isinstance(row, dict) and (bar_time(row.get("time")) is None or bar_time(row.get("time")) + period <= now)
     ]
 
 
