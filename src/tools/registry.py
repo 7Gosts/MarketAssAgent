@@ -297,7 +297,7 @@ def _build_specs() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="prepare_simulated_order",
-            description="解析并校验模拟订单草稿，不写入账本。",
+            description="解析并校验模拟订单草稿，不写入账本。草稿不填止盈时必须传 exit_style=trailing_stop。",
             parameters=_object_schema(
                 prepare_properties,
                 required=["asset_text", "direction", "entry_price", "stop_loss"],
@@ -310,7 +310,7 @@ def _build_specs() -> list[ToolSpec]:
             name="simulate_open_position",
             description=(
                 "创建模拟跟踪单并写入正式账本。订单类型由程序按方向与日线通道方向是否一致标注（顺势、逆势或未标注），写在返回结果里。"
-                "退出方式未指定时，顺势的加密货币订单使用跟踪止损（可不填止盈），其余使用固定止盈。"
+                "退出方式未指定时：没有填止盈的顺势加密货币订单使用跟踪止损；填了止盈的订单和其他订单使用固定止盈。"
             ),
             parameters=_object_schema(
                 order_properties,

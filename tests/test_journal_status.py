@@ -144,7 +144,7 @@ def test_orders_are_labelled_by_daily_direction_and_scored_by_type(monkeypatch, 
     opened = [
         simulate_open_position(**{
             "session_id": session_id, "symbol": "BTC_USDT", "direction": "long",
-            "entry_price": 100.0, "stop_loss": 90.0, "take_profit": 130.0, "position_state": "open",
+            "entry_price": 100.0, "stop_loss": 90.0, "position_state": "open",
             "daily_fetcher": _daily_fetcher("long"),
         }),
         simulate_open_position(**{

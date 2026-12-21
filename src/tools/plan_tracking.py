@@ -14,7 +14,7 @@ from core.conversation_scope import ConversationScope
 from infrastructure.persistence.analysis_snapshot_repository import normalize_snapshot_symbol
 from infrastructure.persistence.db import get_session
 from infrastructure.persistence.models import JournalEvent, JournalIdea
-from infrastructure.persistence.paper_trading_repository import plan_of
+from infrastructure.persistence.paper_trading_repository import ORDER_NOTICE_EVENTS, plan_of
 from domain.market.indicators import (
     ATR_PERIOD,
     ATR_STOP_MULTIPLE,
@@ -633,9 +633,6 @@ def _trigger_facts_text(facts: dict[str, Any] | None) -> str:
     return "\n".join(lines) + "\n以上数值由程序计算，是确定事实，直接引用，不要自行计算或改写。\n\n"
 
 
-ORDER_NOTICE_EVENTS = {"order_filled": "成交", "order_closed_sl": "止损平仓", "order_closed_tp": "止盈平仓"}
-
-
 def build_plan_expired_notification(plan: dict[str, Any]) -> str:
     side = "做多" if plan["direction"] == "long" else "做空"
     return (
@@ -682,29 +679,14 @@ async def _send_fixed_notice(
 
 async def deliver_order_notices(
     *,
-    changed_items: list[dict[str, Any]],
     repository: Any,
     notice_sender: Callable[..., Any] | None,
 ) -> dict[str, int]:
-    """为本轮状态有变化的模拟单登记通知，然后发送全部待发送的通知。
+    """发送模拟单全部待发送的成交和平仓通知。
 
-    通知先登记再发送，发送成功后才清除；发送失败的通知保留到下一轮重试。
+    通知在订单状态流转时登记，这里发送成功后才清除；发送失败的通知保留到下一轮重试。
     """
     counts = {"sent": 0, "failed": 0}
-    for item in changed_items:
-        events = [event for event in item.get("event_types") or [] if event in ORDER_NOTICE_EVENTS]
-        if not events:
-            continue
-        bundle = repository.get_order_bundle(order_id=item["order_id"])
-        if bundle is not None:
-            repository.update_order_plan(
-                order_id=item["order_id"],
-                pending_notices=[
-                    *plan_of(bundle.idea).get("pending_notices", []),
-                    *[{"event_type": event, "attempt": 1} for event in events],
-                ],
-            )
-
     # 先读出全部待发送的通知再发送，发送消息期间不占用数据库事务。
     pending = [
         (
@@ -970,11 +952,10 @@ async def run_plan_tracker(*, notifier: Callable[..., Any], notice_sender: Calla
 
             service = PaperTradingService()
             try:
-                # 先上移跟踪止损，再按价格事件判断平仓。
-                trailing_counts = service.update_trailing_stops()
                 order_counts = service.track_active_orders(all_sessions=True)
+                # 价格事件处理完之后才上移跟踪止损，这样用的是最新的成交价。
+                trailing_counts = service.update_trailing_stops()
                 notice_counts = await deliver_order_notices(
-                    changed_items=order_counts["items"],
                     repository=service.repository,
                     notice_sender=notice_sender,
                 )

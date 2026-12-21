@@ -314,7 +314,8 @@ class PaperTradingService:
     def update_trailing_stops(self, *, daily_fetcher: Any = fetch_market_data) -> dict[str, Any]:
         """按最新一根已收盘日线的收盘价和 ATR 上移跟踪止损订单的止损价。
 
-        止损只朝盈利方向移动；同一根日线只处理一次。日线取不到时本轮不更新，下一轮再试。
+        止损只朝盈利方向移动，并且不会越过价格跟踪记录的最近成交价；同一根日线只处理一次。
+        日线取不到时本轮不更新，下一轮再试。
         """
         counts: dict[str, Any] = {"checked": 0, "updated": 0, "failed": 0, "items": []}
         now = datetime.now(timezone.utc)
@@ -344,17 +345,24 @@ class PaperTradingService:
                 stop = close - ATR_STOP_MULTIPLE * atr if is_long else close + ATR_STOP_MULTIPLE * atr
                 if order.stop_loss is not None and (stop <= order.stop_loss if is_long else stop >= order.stop_loss):
                     continue
-                self.repository.update_order_plan(
+                # 市价已经越过新止损位时不采用它。否则下一笔成交会让订单按止损价记账，记下一笔并不存在的盈亏。
+                # 还没有最近成交价时也先不更新，等价格跟踪处理过成交再说。
+                last_price = self._tracking_state(order).get("last_price")
+                if last_price is None or (stop >= last_price if is_long else stop <= last_price):
+                    continue
+                stop = round(stop, 8)
+                if not self.repository.update_order_plan(
                     order_id=order.order_id,
-                    stop_loss=round(stop, 8),
-                    trailing_stop={"bar_time": bar_time, "stop": round(stop, 8)},
-                )
+                    stop_loss=stop,
+                    trailing_stop={"bar_time": bar_time, "stop": stop},
+                ):
+                    continue
                 counts["updated"] += 1
                 counts["items"].append({
                     "order_id": order.order_id,
                     "symbol": order.symbol,
                     "status": "updated",
-                    "stop_loss": round(stop, 8),
+                    "stop_loss": stop,
                     "bar_time": bar_time,
                 })
             except Exception as exc:

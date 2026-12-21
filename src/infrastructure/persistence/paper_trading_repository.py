@@ -47,6 +47,10 @@ def _parse_datetime(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+# 订单状态变化中需要通知用户的事件，以及它们在通知文字里的名称。
+ORDER_NOTICE_EVENTS = {"order_filled": "成交", "order_closed_sl": "止损平仓", "order_closed_tp": "止盈平仓"}
+
+
 def plan_of(idea: JournalIdea) -> dict[str, Any]:
     """订单记录里由程序维护的部分：类型、初始止损价、退出方式、通知状态等。"""
     return dict((idea.meta_json or {}).get("plan") or {})
@@ -396,6 +400,15 @@ class PaperTradingRepository:
         if tracking_state is not None:
             order.simulation_rule_json = dict(tracking_state)
 
+        plan = plan_of(idea)
+        if transition.event_type in ORDER_NOTICE_EVENTS and plan.get("destination"):
+            # 在状态流转的同一事务里登记通知，后台轮询和会话内同步两条路径都不会漏掉。
+            plan["pending_notices"] = [
+                *plan.get("pending_notices", []),
+                {"event_type": transition.event_type, "attempt": 1},
+            ]
+            idea.meta_json = {**(idea.meta_json or {}), "plan": plan}
+
         now = _utc_now()
         idea.updated_at = now
         order.updated_at = now
@@ -524,6 +537,7 @@ class PaperTradingRepository:
         rows = (
             self.session.query(JournalIdea, PaperOrder)
             .join(PaperOrder, PaperOrder.idea_id == JournalIdea.idea_id)
+            .filter(PaperOrder.status.in_(("pending_trigger", "filled", "closed")))
             .order_by(PaperOrder.id.asc())
             .all()
         )

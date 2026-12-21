@@ -378,8 +378,12 @@ def simulate_open_position(
         if exit_style is None and resolution.get("status") == "exact_match":
             label = label_by_daily_direction(_normalize_direction(direction), symbol, daily_fetcher)
             is_crypto = str(resolution.get("market") or "").lower() in CRYPTO_MARKETS
-            # 顺势的加密货币订单默认用跟踪止损，其余默认用固定止盈。
-            exit_style = "trailing_stop" if label["plan_type"] == "trend" and is_crypto else "fixed_target"
+            # 未指定退出方式时：没有填止盈的顺势加密货币订单用跟踪止损；填了止盈的订单按用户给的目标价固定止盈。
+            exit_style = (
+                "trailing_stop"
+                if take_profit is None and label["plan_type"] == "trend" and is_crypto
+                else "fixed_target"
+            )
         prepared = _build_prepared_order(
             asset_text=symbol,
             direction=direction,
@@ -445,6 +449,11 @@ def simulate_open_position(
             )
         )
         repo.close()
+        if not bundle.created:
+            # 重复请求返回的是已建立的订单，类型和退出方式以订单记录为准。
+            saved_plan = plan_of(bundle.idea)
+            plan_type = saved_plan.get("plan_type") or "unlabeled"
+            plan["exit_style"] = saved_plan.get("exit_style") or "fixed_target"
         return {
             "status": "success",
             "idea_id": bundle.idea.idea_id,

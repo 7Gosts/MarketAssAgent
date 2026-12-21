@@ -331,6 +331,20 @@ def test_take_profit_is_required_only_for_fixed_target_orders(monkeypatch, tmp_p
     assert trailing["exit_style"] == "trailing_stop"
     assert trailing["take_profit"] is None
 
+    # 未指定退出方式但填写了止盈时，按用户给的目标价固定止盈。
+    with_target = simulate_open_position(**{
+        **order, "daily_fetcher": lambda **_: _daily_payload("long"), "take_profit": 130.0,
+        "request_id": "req_exit_style",
+    })
+    assert with_target["exit_style"] == "fixed_target"
+
+    # 重复请求返回已建立的订单，退出方式以订单记录为准。
+    retry = simulate_open_position(**{
+        **order, "daily_fetcher": lambda **_: _daily_payload("long"), "take_profit": 130.0,
+        "request_id": "req_exit_style", "exit_style": "trailing_stop",
+    })
+    assert (retry["created"], retry["order_id"], retry["exit_style"]) == (False, with_target["order_id"], "fixed_target")
+
     # 使用跟踪止损但填写了止盈时，价格关系仍然要校验。
     wrong_target = prepare_simulated_order(**{
         **{key: value for key, value in order.items() if key != "symbol"}, "asset_text": "ETH_USDT",

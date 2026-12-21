@@ -61,6 +61,17 @@ def _stop(order_id: str) -> tuple[float | None, dict]:
         repo.close()
 
 
+def _set_last_price(order_id: str, price: float) -> None:
+    """价格跟踪记录里的最近成交价；跟踪止损不会越过它。"""
+    repo = PaperTradingRepository()
+    try:
+        repo.commit_tracking_state(order_id=order_id, state={
+            "price_tracking": {"last_trade_id": "0", "last_price": price},
+        })
+    finally:
+        repo.close()
+
+
 def test_trailing_stop_ratchets_once_per_daily_bar(monkeypatch, tmp_path: Path):
     _database(monkeypatch, tmp_path)
     service = PaperTradingService()
@@ -68,18 +79,22 @@ def test_trailing_stop_ratchets_once_per_daily_bar(monkeypatch, tmp_path: Path):
     short_order = _open("ETH_USDT", "short")
     fixed = _open("ETH_USDT", "long", exit_style="fixed_target", take_profit=500.0)
     pending = _open("ETH_USDT", "long", position_state="pending")
+    _set_last_price(long_order["order_id"], 450.0)
+    _set_last_price(short_order["order_id"], 160.0)  # 空单的市价低于它的止损价 420
+    for order_id in (fixed["order_id"], pending["order_id"]):
+        _set_last_price(order_id, 450.0)
     try:
         # 最新一根已收盘日线收盘 438、ATR 为 3：多单止损上移到 438 - 3 × 3。
         counts = service.update_trailing_stops(daily_fetcher=_daily("long"))
         assert counts["checked"] == 2  # 持仓中的跟踪止损订单；挂单和固定止盈订单不计入
         assert counts["updated"] == 1
         assert counts["items"][0]["order_id"] == long_order["order_id"]
-        assert _stop(long_order["order_id"]) == (
-            429.0, {**_stop(long_order["order_id"])[1], "trailing_stop": {"bar_time": LAST_BAR_TIME, "stop": 429.0}},
-        )
+        stop, plan = _stop(long_order["order_id"])
+        assert stop == 429.0
+        assert plan["trailing_stop"] == {"bar_time": LAST_BAR_TIME, "stop": 429.0}
         assert _stop(short_order["order_id"])[0] == 420.0  # 171 低于原止损，空单止损不下移
 
-        # 同一根日线不重复处理。
+        # 换一根日线后多单的跟踪位更低，止损不回落；空单上移到 162 + 3 × 3。
         counts = service.update_trailing_stops(daily_fetcher=_daily("short", last_open=NOW - timedelta(days=1)))
         assert (counts["checked"], counts["updated"]) == (2, 1)
         assert _stop(long_order["order_id"])[0] == 429.0
@@ -108,14 +123,32 @@ def test_trailing_stop_ratchets_once_per_daily_bar(monkeypatch, tmp_path: Path):
             session_id=SESSION_ID, symbol="ETHUSDT",
             trade_fetcher=lambda _symbol, last_id=None: {"status": "success", "events": [
                 {"trade_id": "2", "time": (baseline_time + timedelta(seconds=1)).isoformat(), "price": 420.0},
-            ]} if last_id == "1" else {"status": "success", "events": [
-                {"trade_id": "1", "time": baseline_time.isoformat(), "price": 400.0},
-                {"trade_id": "2", "time": (baseline_time + timedelta(seconds=1)).isoformat(), "price": 420.0},
-            ]} if last_id is None else {"status": "success", "events": []},
+            ]},
         )
         closed = [item for item in counts["items"] if item.get("order_id") == long_order["order_id"]]
         assert closed[0]["event_type"] == "order_closed_sl"
         assert closed[0]["order_status"] == "closed"
+    finally:
+        service.close()
+        clear_asset_catalog_cache()
+
+
+def test_trailing_stop_never_moves_past_the_latest_traded_price(monkeypatch, tmp_path: Path):
+    _database(monkeypatch, tmp_path)
+    service = PaperTradingService()
+    dipped = _open("ETH_USDT", "long")
+    fresh = _open("ETH_USDT", "long")
+    # 最新日线收盘 438，跟踪位 429；市价已经跌到 410，这时把止损设到 429 会记下一笔并不存在的盈利。
+    _set_last_price(dipped["order_id"], 410.0)
+    try:
+        counts = service.update_trailing_stops(daily_fetcher=_daily("long"))
+        assert (counts["checked"], counts["updated"]) == (2, 0)
+        assert _stop(dipped["order_id"])[0] == 380.0  # 没有最近成交价的订单也先不更新
+
+        _set_last_price(dipped["order_id"], 450.0)
+        counts = service.update_trailing_stops(daily_fetcher=_daily("long"))
+        assert (counts["checked"], counts["updated"]) == (2, 1)
+        assert _stop(dipped["order_id"])[0] == 429.0
     finally:
         service.close()
         clear_asset_catalog_cache()
@@ -136,7 +169,7 @@ def test_trailing_stop_is_limited_to_crypto_orders(monkeypatch, tmp_path: Path):
     clear_asset_catalog_cache()
 
 
-def test_tracker_trails_stops_before_price_events_and_notifies_afterwards(monkeypatch):
+def test_tracker_processes_price_events_then_trails_stops_then_notifies(monkeypatch):
     import asyncio
 
     import pytest
@@ -162,8 +195,8 @@ def test_tracker_trails_stops_before_price_events_and_notifies_afterwards(monkey
         calls.append("plans")
         return {}
 
-    async def deliver(*, changed_items, repository, notice_sender):
-        calls.append(("notices", changed_items, notice_sender))
+    async def deliver(*, repository, notice_sender):
+        calls.append(("notices", notice_sender))
         return {}
 
     async def sleep(_seconds):
@@ -176,4 +209,4 @@ def test_tracker_trails_stops_before_price_events_and_notifies_afterwards(monkey
 
     with pytest.raises(KeyboardInterrupt):
         asyncio.run(tracking.run_plan_tracker(notifier=None, notice_sender="sender"))
-    assert calls == ["plans", "trail", ("track", True), ("notices", items, "sender"), "close"]
+    assert calls == ["plans", ("track", True), "trail", ("notices", "sender"), "close"]

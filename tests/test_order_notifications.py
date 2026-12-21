@@ -9,7 +9,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from core.conversation_scope import ConversationScope
-from domain.trading.types import OrderTransition
+from domain.trading.paper_trading_service import PaperTradingService
 import infrastructure.persistence.paper_trading_repository as repo_module
 from infrastructure.adapters.feishu_adapter import FeishuAdapter
 from infrastructure.persistence.models import Base, JournalIdea
@@ -63,30 +63,30 @@ def _open(order_id: str | None = None, *, scope: SCOPE | None = SCOPE, **extra):
     return result["order_id"]
 
 
-def _changed(order_id: str, *event_types: str) -> dict:
-    return {"order_id": order_id, "status": "changed", "event_types": list(event_types)}
+class Trades:
+    """按调用顺序给出成交记录；第一笔不晚于订单建立时间，用来建立跟踪起点。"""
+
+    def __init__(self, baseline_time: datetime):
+        self.baseline_time = baseline_time
+        self.rows = [{"trade_id": "0", "time": baseline_time.isoformat(), "price": 110.0}]
+
+    def add(self, price: float) -> None:
+        self.rows.append({
+            "trade_id": str(len(self.rows)),
+            "time": (self.baseline_time + timedelta(seconds=len(self.rows))).isoformat(),
+            "price": price,
+        })
+
+    def __call__(self, _symbol, last_id=None):
+        return {"status": "success", "events": [
+            row for row in self.rows if last_id is None or int(row["trade_id"]) > int(last_id)
+        ]}
 
 
 def _plan(order_id: str) -> dict:
     repo = PaperTradingRepository()
     try:
         return repo_module.plan_of(repo.get_order_bundle(order_id=order_id).idea)
-    finally:
-        repo.close()
-
-
-def _close(order_id: str) -> None:
-    repo = PaperTradingRepository()
-    try:
-        bundle = repo.get_order_bundle(order_id=order_id)
-        now = datetime.now(timezone.utc)
-        repo.apply_transition(OrderTransition(
-            idea_id=bundle.idea.idea_id, order_id=order_id, event_type="order_closed_sl",
-            old_idea_state="open", new_idea_state="closed",
-            old_order_status="filled", new_order_status="closed",
-            event_time=now, event_price=90.0, closed_at=now, closed_price=90.0,
-            close_reason="sl", realized_pnl_pct=-10.0,
-        ))
     finally:
         repo.close()
 
@@ -100,56 +100,58 @@ def _monitor_status(session_factory, plan_id: str) -> str:
         session.close()
 
 
-def test_order_fill_and_close_notices_are_sent_as_fixed_text(monkeypatch, database):
-    order_id = _open()
+def test_fill_and_close_notices_from_the_session_path_are_sent_as_fixed_text(database):
+    order_id = _open(position_state="pending")
     assert _plan(order_id)["destination"] == DESTINATION  # 记录下单时所在的会话，不记录计划编号
-    sender = Sender(fail_first=1)
     repo = PaperTradingRepository()
+    service = PaperTradingService(repository=repo)
+    trades = Trades(repo.get_order_bundle(order_id=order_id).order.created_at)
+    sender = Sender(fail_first=1)
     try:
+        # 用户发起行情分析时，会话内的同步先于后台轮询让订单成交；通知在状态流转时就已登记。
+        trades.add(99.0)
+        service.track_active_orders(session_id="feishu_notices", symbol="ETHUSDT", trade_fetcher=trades)
+        assert _plan(order_id)["pending_notices"] == [{"event_type": "order_filled", "attempt": 1}]
+
         # 第一轮发送失败：通知保留，尝试序号加一。
-        counts = asyncio.run(tracking.deliver_order_notices(
-            changed_items=[_changed(order_id, "order_filled")], repository=repo, notice_sender=sender,
-        ))
+        counts = asyncio.run(tracking.deliver_order_notices(repository=repo, notice_sender=sender))
         assert counts == {"sent": 0, "failed": 1}
         assert _plan(order_id)["pending_notices"] == [{"event_type": "order_filled", "attempt": 2}]
-    finally:
-        repo.close()
-    _close(order_id)
 
-    # 下一轮这笔订单止损平仓：先补发上一轮失败的成交通知，再发平仓通知。
-    repo = PaperTradingRepository()
-    try:
-        counts = asyncio.run(tracking.deliver_order_notices(
-            changed_items=[_changed(order_id, "order_closed_sl")], repository=repo, notice_sender=sender,
-        ))
+        # 之后订单止损平仓：先补发上一轮失败的成交通知，再发平仓通知。
+        trades.add(85.0)
+        service.track_active_orders(session_id="feishu_notices", symbol="ETHUSDT", trade_fetcher=trades)
+        counts = asyncio.run(tracking.deliver_order_notices(repository=repo, notice_sender=sender))
     finally:
-        repo.close()
+        service.close()
     assert counts == {"sent": 2, "failed": 0}
     assert [(notice["message_id"], notice["destination"]) for notice in sender.sent] == [
         ("T00001_order_filled_2", DESTINATION),
         ("T00001_order_closed_sl_1", DESTINATION),
     ]
+    assert sender.calls[0]["message_id"] == "T00001_order_filled_1"
     assert "T00001：ETH_USDT 做多 已成交，成交价 100。当前止损价 90；止盈价 130。" in sender.sent[0]["text"]
     assert "T00001：ETH_USDT 做多 已平仓，平仓价 90，盈亏 -10.00%。" in sender.sent[1]["text"]
     assert _plan(order_id)["pending_notices"] == []
-    assert sender.calls[0]["message_id"] == "T00001_order_filled_1"
 
 
-def test_orders_without_a_destination_or_sender_do_not_block_other_notices(database):
-    legacy = _open(scope=None)
-    notified = _open(take_profit=None, exit_style="trailing_stop")
-    sender = Sender()
+def test_orders_without_a_destination_register_no_notice(database):
+    legacy = _open(scope=None, position_state="pending")
+    notified = _open(take_profit=None, exit_style="trailing_stop", position_state="pending")
     repo = PaperTradingRepository()
+    service = PaperTradingService(repository=repo)
+    trades = Trades(repo.get_order_bundle(order_id=legacy).order.created_at)
+    trades.add(99.0)
+    sender = Sender()
     try:
-        # 上线前建立的订单没有会话信息：不发送，直接清除待发送通知。
-        counts = asyncio.run(tracking.deliver_order_notices(
-            changed_items=[_changed(legacy, "order_closed_tp"), _changed(notified, "order_filled")],
-            repository=repo, notice_sender=sender,
-        ))
+        service.track_active_orders(session_id="feishu_notices", symbol="ETHUSDT", trade_fetcher=trades)
+        counts = asyncio.run(tracking.deliver_order_notices(repository=repo, notice_sender=sender))
     finally:
-        repo.close()
+        service.close()
+    # 上线前建立的订单没有会话信息：不登记也不发送通知，不影响其他订单。
     assert counts == {"sent": 1, "failed": 0}
-    assert _plan(legacy)["pending_notices"] == []
+    assert not _plan(legacy).get("pending_notices")
+    assert _plan(notified)["pending_notices"] == []
     assert "退出方式为跟踪止损" in sender.sent[0]["text"]
 
 
