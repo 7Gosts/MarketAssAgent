@@ -115,42 +115,6 @@ async def send_text_message(
     return data
 
 
-async def send_post_message(
-    tenant_access_token: str,
-    receive_id: str,
-    text: str,
-    receive_id_type: str = "open_id",
-    timeout_sec: float = 10.0,
-) -> Dict[str, Any]:
-    """发送飞书 post 富文本消息（统一 Markdown 展示入口）。"""
-    if not tenant_access_token:
-        raise RuntimeError("缺少 tenant_access_token。")
-    if not receive_id:
-        raise RuntimeError("缺少 receive_id。")
-
-    headers = {
-        "Authorization": f"Bearer {tenant_access_token}",
-        "Content-Type": "application/json; charset=utf-8",
-    }
-    payload = {
-        "receive_id": receive_id,
-        "msg_type": "post",
-        "content": json.dumps(_build_post_body(text), ensure_ascii=False),
-    }
-    params = {"receive_id_type": receive_id_type}
-
-    async with httpx.AsyncClient(timeout=timeout_sec) as client:
-        resp = await client.post(FEISHU_MESSAGE_URL, params=params, headers=headers, json=payload)
-        if resp.status_code >= 400:
-            body = resp.text
-            raise RuntimeError(f"发送飞书 post 消息失败: status={resp.status_code}, body={body}")
-        data = resp.json()
-
-    if int(data.get("code", -1)) != 0:
-        raise RuntimeError(f"发送飞书 post 消息失败: {data}")
-    return data
-
-
 async def send_interactive_message(
     tenant_access_token: str,
     receive_id: str,
@@ -192,37 +156,6 @@ def _build_lark_md_card(text: str) -> Dict[str, Any]:
         "config": {"wide_screen_mode": True},
         "header": {"template": "blue", "title": {"tag": "plain_text", "content": _reply_title()}},
         "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": text or "（空响应）"}}],
-    }
-
-
-def _build_post_body(text: str) -> Dict[str, Any]:
-    """按飞书 post 结构构建内容，避免单元素过长导致 400。"""
-    normalized = (text or "").strip() or "（空响应）"
-    lines = [line.strip() for line in normalized.splitlines()]
-    lines = [line for line in lines if line]
-    if not lines:
-        lines = [normalized]
-
-    # 控制单文本段长度，减少被 Feishu 拒绝的概率
-    max_chunk = 900
-    content: list[list[dict[str, str]]] = []
-    for line in lines:
-        if len(line) <= max_chunk:
-            content.append([{"tag": "text", "text": line}])
-            continue
-        start = 0
-        while start < len(line):
-            chunk = line[start : start + max_chunk]
-            content.append([{"tag": "text", "text": chunk}])
-            start += max_chunk
-
-    return {
-        "post": {
-            "zh_cn": {
-                "title": _reply_title(),
-                "content": content,
-            }
-        }
     }
 
 
@@ -318,6 +251,21 @@ class FeishuAdapter:
                 "chat_type": str(chat_type or "").strip().lower(),
             },
         )
+
+    async def send_notification(
+        self,
+        *,
+        text: str,
+        receive_id: str,
+        receive_id_type: str,
+    ) -> Dict[str, Any]:
+        """发送固定文字的后台通知，不经过模型，也不写入会话记录；失败时返回非 0 的 code。"""
+        try:
+            await self._send_text_message(text, receive_id, receive_id_type)
+        except Exception as e:
+            logger.exception("[FeishuAdapter] 后台通知发送失败 receive_id=%s", _display_id(receive_id))
+            return {"code": -1, "msg": str(e)}
+        return {"code": 0, "msg": "success"}
 
     async def handle_plan_monitor_event(
         self,
@@ -540,24 +488,6 @@ class FeishuAdapter:
                 receive_id_type=receive_id_type,
             )
 
-    async def _send_post_message(
-        self,
-        text: str,
-        receive_id: str,
-        receive_id_type: str,
-    ) -> None:
-        token = await self._get_access_token()
-        logger.info(
-            "[FeishuAdapter] 发送 post 消息 receive_id=%s preview=%r",
-            _display_id(receive_id),
-            _preview_text(text),
-        )
-        await send_post_message(
-            tenant_access_token=token,
-            receive_id=receive_id,
-            text=text,
-            receive_id_type=receive_id_type,
-        )
 
     async def _send_text_message(
         self,

@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from infrastructure.persistence.analysis_snapshot_repository import normalize_snapshot_symbol
-from domain.trading.types import OrderTransition
+from domain.trading.types import ORDER_NOTICE_EVENTS, OrderTransition
 
 from .db import get_session
 from .models import JournalEvent, JournalIdea, PaperOrder
@@ -47,6 +47,11 @@ def _parse_datetime(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def plan_of(idea: JournalIdea) -> dict[str, Any]:
+    """订单记录里由程序维护的部分：类型、初始止损价、退出方式、通知状态等。"""
+    return dict((idea.meta_json or {}).get("plan") or {})
+
+
 @dataclass(frozen=True)
 class CreateTrackedOrderCommand:
     session_id: str
@@ -75,6 +80,8 @@ class CreateTrackedOrderCommand:
     timeout_bars: int | None = None
     meta: dict[str, Any] | None = None
     simulation_rule: dict[str, Any] | None = None
+    # 由代码标注的类型、大周期方向、初始止损价、退出方式等，随订单保存，不随模拟规则字段被覆盖。
+    plan: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -173,7 +180,8 @@ class PaperTradingRepository:
         stop_loss = _clean_float(command.stop_loss)
         take_profit = _clean_float(command.take_profit)
         position_size = _clean_float(command.position_size)
-        if entry_price is None or stop_loss is None or take_profit is None:
+        trailing_stop = str((command.plan or {}).get("exit_style") or "") == "trailing_stop"
+        if entry_price is None or stop_loss is None or (take_profit is None and not trailing_stop):
             raise ValueError("entry_price / stop_loss / take_profit 必须是有效数字")
         if position_size is not None and position_size <= 0:
             raise ValueError("position_size 必须大于 0")
@@ -232,7 +240,7 @@ class PaperTradingRepository:
             opened_at=opened_at,
             opened_price=filled_price,
             strategy_reason=_clean_text(command.strategy_reason) or None,
-            meta_json=dict(command.meta or {}),
+            meta_json={**dict(command.meta or {}), "plan": dict(command.plan or {})},
             created_at=now,
             updated_at=now,
         )
@@ -388,6 +396,15 @@ class PaperTradingRepository:
         if tracking_state is not None:
             order.simulation_rule_json = dict(tracking_state)
 
+        plan = plan_of(idea)
+        if transition.event_type in ORDER_NOTICE_EVENTS and plan.get("destination"):
+            # 在状态流转的同一事务里登记通知，后台轮询和会话内同步两条路径都不会漏掉。
+            plan["pending_notices"] = [
+                *plan.get("pending_notices", []),
+                {"event_type": transition.event_type, "attempt": 1},
+            ]
+            idea.meta_json = {**(idea.meta_json or {}), "plan": plan}
+
         now = _utc_now()
         idea.updated_at = now
         order.updated_at = now
@@ -488,6 +505,69 @@ class PaperTradingRepository:
         return query.order_by(JournalEvent.event_time.desc(), JournalEvent.id.desc()).limit(
             max(1, int(limit))
         ).all()
+
+    def update_order_plan(self, *, order_id: str, stop_loss: float | None = None, **changes: Any) -> bool:
+        """把 changes 合并进订单记录的 meta_json.plan；传入 stop_loss 时同时更新止损价。
+
+        传入 stop_loss 而订单已不在持仓状态时不做任何修改并返回 False。
+        """
+        self.session.rollback()
+        bundle = self.get_order_bundle(order_id=order_id)
+        if bundle is None:
+            return False
+        if stop_loss is not None:
+            if bundle.order.status != "filled":
+                return False
+            bundle.order.stop_loss = stop_loss
+        bundle.idea.meta_json = {**(bundle.idea.meta_json or {}), "plan": {**plan_of(bundle.idea), **changes}}
+        bundle.idea.updated_at = _utc_now()
+        try:
+            self.session.commit()
+        except IntegrityError:
+            self.session.rollback()
+            raise
+        return True
+
+    def list_orders_with_pending_notices(self) -> list[TrackedOrderBundle]:
+        """列出还有通知没发出去的订单；调用方发送消息期间不持有数据库事务。"""
+        rows = (
+            self.session.query(JournalIdea, PaperOrder)
+            .join(PaperOrder, PaperOrder.idea_id == JournalIdea.idea_id)
+            .filter(PaperOrder.status.in_(("pending_trigger", "filled", "closed")))
+            .order_by(PaperOrder.id.asc())
+            .all()
+        )
+        bundles = [
+            TrackedOrderBundle(idea=idea, order=order, created=False)
+            for idea, order in rows
+            if plan_of(idea).get("pending_notices")
+        ]
+        for bundle in bundles:
+            self.session.expunge(bundle.idea)
+            self.session.expunge(bundle.order)
+        self.session.rollback()
+        return bundles
+
+    def list_closed_orders(self, *, session_id: str) -> list[Any]:
+        """列出会话内全部已平仓订单，供按类型统计成绩；不限制条数，也不按标的和周期过滤。"""
+        clean_session = _clean_text(session_id)
+        if not clean_session:
+            return []
+        return (
+            self.session.query(
+                PaperOrder.order_id.label("order_id"),
+                PaperOrder.side.label("direction"),
+                PaperOrder.trigger_price.label("trigger_price"),
+                PaperOrder.limit_price.label("limit_price"),
+                PaperOrder.filled_price.label("filled_price"),
+                PaperOrder.realized_pnl_pct.label("realized_pnl_pct"),
+                JournalIdea.meta_json.label("meta_json"),
+            )
+            .join(JournalIdea, PaperOrder.idea_id == JournalIdea.idea_id)
+            .filter(JournalIdea.session_id == clean_session, PaperOrder.status == "closed")
+            .order_by(PaperOrder.closed_at.asc(), PaperOrder.id.asc())
+            .all()
+        )
 
     def list_recent_orders(
         self,

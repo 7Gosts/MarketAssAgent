@@ -199,8 +199,12 @@ def _is_semantically_consistent(query: str, candidate: dict[str, Any]) -> bool:
     return False
 
 
-def _resolve_market_symbol_internal(query: str, interval: str = "1d", *, auto_register: bool = True) -> dict[str, Any]:
-    raw = str(query or "").strip()
+def resolve_market_symbol(text: str, interval: str = "1d", *, auto_register: bool = True) -> dict[str, Any]:
+    """将用户输入的标的名称或代码解析为规范交易代码。
+
+    优先查本地 market_config.json；未命中时尝试发现候选、验活并在高置信场景下自动注册。
+    """
+    raw = str(text or "").strip()
     if not raw:
         return {"status": "error", "message": "请提供标的名称或代码"}
 
@@ -725,14 +729,6 @@ def _fetch_au0_akshare_kline(interval: str = "1d", limit: int = 200) -> dict[str
     }
 
 
-def resolve_market_symbol(text: str, interval: str = "1d", auto_register: bool = True) -> dict[str, Any]:
-    """将用户输入的标的名称或代码解析为规范交易代码。
-
-    优先查本地 market_config.json；未命中时尝试发现候选、验活并在高置信场景下自动注册。
-    """
-    return _resolve_market_symbol_internal(text, interval=interval, auto_register=auto_register)
-
-
 # ── 主入口 ──
 
 
@@ -751,7 +747,7 @@ def fetch_market_data(symbol: str, interval: str = "1d") -> dict[str, Any]:
     Returns:
         包含 K 线数据的字典，含 symbol, interval, market, data, count, status 字段
     """
-    resolution = _resolve_market_symbol_internal(symbol, interval=interval, auto_register=True)
+    resolution = resolve_market_symbol(symbol, interval=interval)
     if resolution.get("status") != "success":
         message = str(resolution.get("message") or "标的解析失败").strip() or "标的解析失败"
         out = {

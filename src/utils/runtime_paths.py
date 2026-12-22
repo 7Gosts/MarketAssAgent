@@ -21,10 +21,6 @@ def get_data_root(*, repo_root: Path | None = None) -> Path:
     return _default_data_root()
 
 
-def get_sessions_dir(*, repo_root: Path | None = None) -> Path:
-    return get_data_root(repo_root=repo_root) / "sessions"
-
-
 def get_debug_dir(*, repo_root: Path | None = None) -> Path:
     return get_data_root(repo_root=repo_root) / "debug"
 

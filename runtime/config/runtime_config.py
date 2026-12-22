@@ -150,36 +150,6 @@ def get_ma_system() -> dict[str, Any]:
     return node if isinstance(node, dict) else {}
 
 
-def get_min_journal_rr(default: float = 1.2) -> float:
-    cfg = get_analysis_config()
-    v = cfg.get("min_journal_rr", default)
-    try:
-        x = float(v)
-        return x if x > 0 else float(default)
-    except (TypeError, ValueError):
-        return float(default)
-
-
-def get_journal_quality() -> dict[str, Any]:
-    cfg = get_analysis_config()
-    node = cfg.get("journal_quality")
-    return node if isinstance(node, dict) else {}
-
-
-def get_journal_action_thresholds() -> tuple[float, float]:
-    cfg = get_analysis_config()
-    node = cfg.get("journal_action_thresholds")
-    if not isinstance(node, dict):
-        return 1.45, 1.2
-    worth = node.get("worth_doing_rr")
-    observe = node.get("observe_rr")
-    worth_v = float(worth) if isinstance(worth, (int, float)) else 1.45
-    observe_v = float(observe) if isinstance(observe, (int, float)) else 1.2
-    if worth_v < observe_v:
-        worth_v = observe_v
-    return worth_v, observe_v
-
-
 def get_database_config() -> dict[str, Any]:
     cfg = get_analysis_config()
     node = cfg.get("database")
@@ -190,45 +160,6 @@ def get_postgres_dsn() -> str:
     db = get_database_config()
     pg = db.get("postgres") if isinstance(db.get("postgres"), dict) else {}
     return str(pg.get("dsn") or "").strip()
-
-
-def get_accounts_config() -> dict[str, dict[str, Any]]:
-    """多币种账户：键为大写币种代码（CNY/USD），值为 balance / max_loss_pct / qty_step 等。"""
-    cfg = get_analysis_config()
-    node = cfg.get("accounts")
-    if not isinstance(node, dict):
-        return {}
-    out: dict[str, dict[str, Any]] = {}
-    for k, v in node.items():
-        ck = str(k).strip().upper()
-        if isinstance(v, dict) and ck:
-            out[ck] = dict(v)
-    return out
-
-
-def get_account_system_config() -> dict[str, Any]:
-    """account_system 子树（无 enabled 开关；账本逻辑始终启用，无 PG 时内部 no-op）。"""
-    cfg = get_analysis_config()
-    node = cfg.get("account_system")
-    return node if isinstance(node, dict) else {}
-
-
-def get_account_initial_balance(currency: str) -> float:
-    ac = get_accounts_config()
-    c = str(currency).strip().upper()
-    if c in ac:
-        val = ac[c].get("initial_balance") or ac[c].get("balance")
-        try:
-            return float(val)
-        except (TypeError, ValueError):
-            return 0.0
-    return 0.0
-
-
-def get_feature_flags() -> dict[str, Any]:
-    cfg = get_analysis_config()
-    node = cfg.get("feature_flags")
-    return node if isinstance(node, dict) else {}
 
 
 def get_agent_context_config() -> dict[str, Any]:
@@ -270,35 +201,3 @@ def get_agent_context_limits() -> dict[str, int | float]:
         "estimator_margin": 0.08,
         "full_result_turns": _coerce_positive_int(cfg.get("full_result_turns"), 2, minimum=1),
     }
-
-
-def is_feature_enabled(name: str, *, default: bool = False) -> bool:
-    key = str(name).strip()
-    if not key:
-        return bool(default)
-
-    env_key = f"MARKETASSAGENT_FEATURE_{key.upper()}"
-    env_val = os.getenv(env_key, "").strip().lower()
-    if env_val in {"1", "true", "yes", "on"}:
-        return True
-    if env_val in {"0", "false", "no", "off"}:
-        return False
-
-    flags = get_feature_flags()
-    raw = flags.get(key, default)
-    if isinstance(raw, bool):
-        return raw
-    if isinstance(raw, (int, float)):
-        return bool(raw)
-    if isinstance(raw, str):
-        return raw.strip().lower() in {"1", "true", "yes", "on"}
-    return bool(default)
-
-
-def reload_accounts_config() -> None:
-    """Force reload of YAML config (accounts and other parameters).
-
-    Call this after editing `runtime/config/analysis_defaults.yaml` during runtime.
-    """
-    global _CFG_CACHE
-    _CFG_CACHE = _load_yaml(_require_cfg_path())

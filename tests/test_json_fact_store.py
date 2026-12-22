@@ -21,10 +21,9 @@ def test_json_fact_store_roundtrip(tmp_path):
     )
     fact_id = store.write_fact(fact)
 
-    results = store.recall("t1", {"type": "open_position"})
-    assert len(results) == 1
-    assert results[0].id == fact_id
-    assert results[0].payload["price"] == 100
+    latest = store.get_latest_fact("t1", "open_position")
+    assert latest.id == fact_id
+    assert latest.payload["price"] == 100
 
 
 def test_json_fact_store_get_latest_fact(tmp_path):

@@ -22,6 +22,14 @@ from core.agent import MarketReActAgent
 from core.llm_client import OpenAICompatibleLLMClient
 
 
+def _last_text(result: dict) -> str:
+    for message in reversed(result.get("messages", [])):
+        content = getattr(message, "content", None)
+        if content:
+            return str(content)
+    return ""
+
+
 async def test_provider(provider: str):
     print(f"\n{'='*60}")
     print(f"开始测试 Provider: {provider.upper()}")
@@ -48,14 +56,15 @@ async def test_provider(provider: str):
             allowed_tools=["get_response_guidance"],
         )
 
-        print(f"\n返回结果 recommendation:")
-        print(result.get("recommendation"))
+        print("\n返回结果:")
+        print(_last_text(result))
 
         has_tool_calls = any(
             hasattr(m, "tool_calls") and m.tool_calls
             for m in result.get("messages", [])
         )
         print(f"\n是否触发 Tool Calling: {has_tool_calls}")
+
 
     except Exception as e:
         print(f"❌ 测试失败: {type(e).__name__}: {e}")

@@ -13,7 +13,6 @@ from utils.runtime_paths import get_debug_dir
 from .llm_client import LLMClientError, build_request_payload
 from .message_protocol import Message, ToolCall
 from .state import AgentState
-from .supervisor import supervisor_node
 from .tool_protocol import ToolContext
 from utils.crash_injection import crash_if_requested
 
@@ -210,7 +209,6 @@ class NativeAgentLoop:
 
 def _finalize(state: AgentState) -> dict[str, Any]:
     finalized = dict(state)
-    finalized.update(supervisor_node(state))
     finalized["metadata"] = state.get("metadata") or {}
     finalized["error"] = state.get("error")
     return finalized

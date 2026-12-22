@@ -154,16 +154,17 @@ def test_real_cancel_spec_hides_and_overrides_runtime_context(monkeypatch) -> No
     }
 
 
-def test_plan_monitor_tool_exposes_optional_interval_and_validity_defaults() -> None:
+def test_plan_monitor_tool_exposes_optional_interval_and_validity() -> None:
     spec = get_tool_registry().get("start_plan_monitor")
     assert spec is not None
     properties = spec.parameters["properties"]
 
-    assert properties["interval"]["enum"] == ["15m", "1h", "4h"]
-    assert properties["interval"]["default"] == "15m"
+    # 周期和有效期不设固定默认值：未传时由程序按计划类型（顺势、逆势、未标注）决定。
+    assert properties["interval"]["enum"] == ["15m", "1h", "4h", "1d"]
+    assert "default" not in properties["interval"]
     assert properties["valid_hours"]["minimum"] == 1
     assert properties["valid_hours"]["maximum"] == 72
-    assert properties["valid_hours"]["default"] == 8
+    assert "default" not in properties["valid_hours"]
     assert "interval" not in spec.parameters["required"]
     assert "valid_hours" not in spec.parameters["required"]
 

@@ -10,7 +10,17 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict
+import statistics
+from typing import Any, Callable, Dict
+
+from core.conversation_scope import ConversationScope
+from domain.trading.paper_trading_service import CRYPTO_MARKETS
+from infrastructure.persistence.paper_trading_repository import (
+    CreateTrackedOrderCommand,
+    PaperTradingRepository,
+    plan_of,
+)
+from tools.plan_tracking import PLAN_TYPE_LABELS, feishu_destination, label_by_daily_direction
 
 
 def _normalize_direction(value: Any) -> str:
@@ -132,6 +142,17 @@ def _resolve_formal_order_symbol(asset_text: str) -> dict[str, Any]:
     }
 
 
+def _unresolved_order(asset_text: str, resolution: dict[str, Any]) -> dict[str, Any]:
+    """标的不唯一或不是正式代码时，返回需要用户确认的结果。"""
+    return {
+        "status": str(resolution.get("status") or "confirm_required"),
+        "asset_text": asset_text,
+        "message": resolution.get("message") or "标的无法解析为正式代码",
+        "candidates": resolution.get("candidates", []),
+        "symbol": resolution.get("symbol"),
+    }
+
+
 def _build_prepared_order(
     *,
     asset_text: str,
@@ -147,17 +168,13 @@ def _build_prepared_order(
     position_state: str,
     valid_until: str,
     strategy_reason: str,
+    exit_style: str | None = None,
 ) -> dict[str, Any]:
+    """校验一份已经解析出正式代码的订单；exit_style 未指定时按固定止盈校验。"""
+    trailing_stop = exit_style == "trailing_stop"
     resolution = _resolve_formal_order_symbol(asset_text)
     if resolution.get("status") != "exact_match":
-        return {
-            "status": str(resolution.get("status") or "confirm_required"),
-            "asset_text": asset_text,
-            "message": resolution.get("message") or "标的无法解析为正式代码",
-            "candidates": resolution.get("candidates", []),
-            "symbol": resolution.get("symbol"),
-        }
-
+        return _unresolved_order(asset_text, resolution)
     normalized_direction = _normalize_direction(direction)
     normalized_position_state = _normalize_position_state(position_state)
     entry = _to_float(entry_price)
@@ -173,7 +190,7 @@ def _build_prepared_order(
         missing.append("entry_price")
     if stop is None:
         missing.append("stop_loss")
-    if target is None:
+    if target is None and not trailing_stop:
         missing.append("take_profit")
     if missing:
         return {
@@ -192,21 +209,26 @@ def _build_prepared_order(
             "message": "position_size 必须大于 0。",
         }
 
-    if normalized_direction == "long" and not (stop < entry < target):
+    if trailing_stop and str(resolution.get("market") or "").lower() not in CRYPTO_MARKETS:
         return {
             "status": "invalid",
             "asset_text": asset_text,
             "symbol": resolution.get("symbol"),
-            "direction": normalized_direction,
-            "message": "多单价格关系应满足 stop_loss < entry_price < take_profit。",
+            "message": "跟踪止损目前只支持 gate.io 现货的加密货币订单，请填写止盈并改用固定止盈。",
         }
-    if normalized_direction == "short" and not (target < entry < stop):
+    if target is not None and not (
+        stop < entry < target if normalized_direction == "long" else target < entry < stop
+    ):
         return {
             "status": "invalid",
             "asset_text": asset_text,
             "symbol": resolution.get("symbol"),
             "direction": normalized_direction,
-            "message": "空单价格关系应满足 take_profit < entry_price < stop_loss。",
+            "message": (
+                "多单价格关系应满足 stop_loss < entry_price < take_profit。"
+                if normalized_direction == "long"
+                else "空单价格关系应满足 take_profit < entry_price < stop_loss。"
+            ),
         }
 
     interval_value = str(interval or "manual").strip() or "manual"
@@ -224,6 +246,7 @@ def _build_prepared_order(
         "position_state": normalized_position_state,
         "valid_until": valid_until,
         "strategy_reason": strategy_reason,
+        "exit_style": "trailing_stop" if trailing_stop else "fixed_target",
     }
     return {
         "status": "ready",
@@ -237,6 +260,7 @@ def _build_prepared_order(
         "position_size": size,
         "interval": interval_value,
         "position_state": normalized_position_state,
+        "exit_style": simulate_args["exit_style"],
         "resolution": resolution,
         "simulate_args": simulate_args,
         "message": f"已解析为 {resolution['symbol']}，参数校验通过，可创建模拟跟踪单。",
@@ -248,7 +272,7 @@ def prepare_simulated_order(
     direction: str,
     entry_price: float,
     stop_loss: float,
-    take_profit: float,
+    take_profit: float | None = None,
     position_size: float | None = None,
     session_id: str = "default",
     interval: str = "manual",
@@ -257,6 +281,7 @@ def prepare_simulated_order(
     position_state: str = "pending",
     valid_until: str = "",
     strategy_reason: str = "",
+    exit_style: str | None = None,
 ) -> Dict[str, Any]:
     """解析并校验直接开单草稿，不写库。
 
@@ -277,7 +302,47 @@ def prepare_simulated_order(
         position_state=position_state,
         valid_until=valid_until,
         strategy_reason=strategy_reason,
+        exit_style=exit_style,
     )
+
+
+def _order_stats(closed_orders: list[Any]) -> Dict[str, Dict[str, Any]]:
+    """按类型统计已平仓订单：笔数、胜率、平均盈亏、平均 R 和中位 R。
+
+    R = 盈亏百分比 ÷ 初始止损距离百分比；没有记录初始止损价的历史订单不计算 R。
+    """
+    rows: Dict[str, list[Dict[str, float]]] = {plan_type: [] for plan_type in PLAN_TYPE_LABELS}
+    for order in closed_orders:
+        if order.realized_pnl_pct is None:
+            continue
+        plan = plan_of(order)
+        plan_type = str(plan.get("plan_type") or "")
+        entry = order.filled_price or order.trigger_price or order.limit_price
+        stop_distance_pct = (
+            abs(float(entry) - float(plan["initial_stop"])) / float(entry) * 100.0
+            if entry and _to_float(plan.get("initial_stop"))
+            else 0.0
+        )
+        rows[plan_type if plan_type in rows else "unlabeled"].append(
+            {
+                "pnl_pct": float(order.realized_pnl_pct),
+                "r": float(order.realized_pnl_pct) / stop_distance_pct if stop_distance_pct else None,
+            }
+        )
+
+    stats: Dict[str, Dict[str, Any]] = {}
+    for plan_type, items in rows.items():
+        pnl = [item["pnl_pct"] for item in items]
+        r_values = sorted(item["r"] for item in items if item["r"] is not None)
+        stats[plan_type] = {
+            "label": PLAN_TYPE_LABELS[plan_type],
+            "count": len(items),
+            "win_rate_pct": round(sum(1 for value in pnl if value > 0) / len(pnl) * 100.0, 1) if pnl else None,
+            "avg_pnl_pct": round(sum(pnl) / len(pnl), 4) if pnl else None,
+            "avg_r": round(sum(r_values) / len(r_values), 2) if r_values else None,
+            "median_r": round(statistics.median(r_values), 2) if r_values else None,
+        }
+    return stats
 
 
 def simulate_open_position(
@@ -285,7 +350,7 @@ def simulate_open_position(
     direction: str,
     entry_price: float,
     stop_loss: float,
-    take_profit: float,
+    take_profit: float | None = None,
     position_size: float | None = None,
     session_id: str = "default",
     interval: str = "manual",
@@ -294,6 +359,9 @@ def simulate_open_position(
     position_state: str = "pending",
     valid_until: str = "",
     strategy_reason: str = "",
+    daily_fetcher: Callable[..., Dict[str, Any]] | None = None,
+    exit_style: str | None = None,
+    scope: ConversationScope | None = None,
 ) -> Dict[str, Any]:
     """创建模拟跟踪单（正式写入 journal_ideas / paper_orders / journal_events）
 
@@ -302,15 +370,33 @@ def simulate_open_position(
         direction: 方向 (long/short)
         entry_price: 入场价格
         stop_loss: 止损价格
-        take_profit: 第一目标/默认止盈价格
+        take_profit: 止盈价格；使用跟踪止损时可以不填
         position_size: 仓位数量；例如 ETH 的 0.2，未提供时不记录
         session_id: 会话标识
         position_state: pending 表示等待入场/挂单，open 表示已经开仓/已成交
+        daily_fetcher: 取日线行情的函数，用于按代码标注订单类型
+        exit_style: 退出方式，trailing_stop 或 fixed_target；未指定时按类型、止盈和市场决定，见返回结果
+        scope: 下单时所在的会话，成交和平仓通知发回这个会话
 
     Returns:
-        包含 idea_id / order_id 和确认信息的字典
+        包含 idea_id / order_id、订单类型和退出方式的字典
     """
     try:
+        resolution = _resolve_formal_order_symbol(symbol)
+        if resolution.get("status") != "exact_match":
+            return {**_unresolved_order(symbol, resolution), "idea_id": None, "order_id": None, "created": False}
+
+        # 订单类型由程序标注。计划提醒与模拟单互不关联，订单不保存计划编号。
+        label = label_by_daily_direction(_normalize_direction(direction), symbol, daily_fetcher)
+        plan_type = label["plan_type"]
+        is_crypto = str(resolution.get("market") or "").lower() in CRYPTO_MARKETS
+        if exit_style is None:
+            # 没有填止盈的顺势加密货币订单用跟踪止损；填了止盈的订单和其他订单按给定的止盈价退出。
+            exit_style = (
+                "trailing_stop"
+                if plan_type == "trend" and is_crypto and _to_float(take_profit) is None
+                else "fixed_target"
+            )
         prepared = _build_prepared_order(
             asset_text=symbol,
             direction=direction,
@@ -325,62 +411,65 @@ def simulate_open_position(
             position_state=position_state,
             valid_until=valid_until,
             strategy_reason=strategy_reason,
+            exit_style=exit_style,
         )
         if prepared.get("status") != "ready":
-            return {
-                **prepared,
-                "idea_id": None,
-                "order_id": None,
-                "created": False,
-            }
+            return {**prepared, "idea_id": None, "order_id": None, "created": False}
 
-        from infrastructure.persistence.paper_trading_repository import (
-            CreateTrackedOrderCommand,
-            PaperTradingRepository,
-        )
-
-        simulate_args = prepared["simulate_args"]
+        order = prepared["simulate_args"]
         repo = PaperTradingRepository()
-        bundle = repo.create_tracked_order(
-            CreateTrackedOrderCommand(
-                session_id=simulate_args["session_id"],
-                symbol=simulate_args["symbol"],
-                direction=simulate_args["direction"],
-                interval=simulate_args["interval"],
-                request_id=simulate_args["request_id"],
-                source_snapshot_id=simulate_args["source_snapshot_id"],
-                position_state=simulate_args["position_state"],
-                strategy_reason=simulate_args["strategy_reason"],
-                valid_until=simulate_args["valid_until"],
-                entry_price=simulate_args["entry_price"],
-                stop_loss=simulate_args["stop_loss"],
-                take_profit=simulate_args["take_profit"],
-                position_size=simulate_args["position_size"],
+        try:
+            bundle = repo.create_tracked_order(CreateTrackedOrderCommand(
+                session_id=order["session_id"],
+                symbol=order["symbol"],
+                direction=order["direction"],
+                interval=order["interval"],
+                request_id=order["request_id"],
+                source_snapshot_id=order["source_snapshot_id"],
+                position_state=order["position_state"],
+                strategy_reason=order["strategy_reason"],
+                valid_until=order["valid_until"],
+                entry_price=order["entry_price"],
+                stop_loss=order["stop_loss"],
+                take_profit=order["take_profit"],
+                position_size=order["position_size"],
                 market=str(prepared.get("market") or ""),
-                meta={
-                    "asset_text": prepared.get("asset_text"),
-                    "symbol_resolution": prepared.get("resolution"),
+                meta={"asset_text": symbol, "symbol_resolution": resolution},
+                plan={
+                    "plan_type": plan_type,
+                    "trend_direction": label["trend_direction"],
+                    "initial_stop": order["stop_loss"],
+                    "exit_style": order["exit_style"],
+                    # 建立时所在的会话，用于成交和平仓通知。
+                    "destination": feishu_destination(scope),
                 },
-            )
-        )
-        repo.close()
+            ))
+        finally:
+            repo.close()
+
+        # 重复请求返回的是已建立的订单，类型和退出方式以订单记录为准。
+        saved = plan_of(bundle.idea)
+        plan_type = saved["plan_type"]
         return {
             "status": "success",
             "idea_id": bundle.idea.idea_id,
             "order_id": bundle.order.order_id,
             "order_status": bundle.order.status,
             "idea_state": bundle.idea.state,
-            "position_state": simulate_args["position_state"],
+            "position_state": order["position_state"],
             "created": bundle.created,
             "symbol": bundle.order.symbol,
             "direction": bundle.order.side,
-            "entry_price": simulate_args["entry_price"],
+            "plan_type": plan_type,
+            "plan_type_label": PLAN_TYPE_LABELS[plan_type],
+            "exit_style": saved["exit_style"],
+            "entry_price": order["entry_price"],
             "stop_loss": bundle.order.stop_loss,
             "take_profit": bundle.order.tp1,
             "position_size": bundle.order.position_size,
             "message": (
                 f"已创建模拟跟踪单 {bundle.order.symbol} {bundle.order.side}，"
-                f"状态 {bundle.order.status}，Order ID: {bundle.order.order_id}"
+                f"状态 {bundle.order.status}，类型 {PLAN_TYPE_LABELS[plan_type]}，Order ID: {bundle.order.order_id}"
             ),
         }
     except Exception as e:
@@ -490,6 +579,7 @@ def get_journal_status(
             limit=20,
         )
         events.reverse()
+        stats_by_plan_type = _order_stats(repo.list_closed_orders(session_id=session_id))
         repo.close()
 
         pending_orders = []
@@ -541,6 +631,7 @@ def get_journal_status(
             "open_positions": open_positions,
             "recent_closed": recent_closed[:10],
             "recent_events": recent_events,
+            "stats_by_plan_type": stats_by_plan_type,
             "total_pending": len(pending_orders),
             "total_open": len(open_positions),
             "total_closed": len(recent_closed),
@@ -560,6 +651,7 @@ def get_journal_status(
             "open_positions": [],
             "recent_closed": [],
             "recent_events": [],
+            "stats_by_plan_type": {},
             "total_open": 0,
             "total_pending": 0,
             "total_closed": 0,

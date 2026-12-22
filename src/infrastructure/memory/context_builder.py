@@ -66,6 +66,7 @@ def compact_tool_result(tool_name: str, result: Any) -> Any:
                     for row in (result.get(key) or [])
                     if isinstance(row, dict)
                 ]
+            out["stats_by_plan_type"] = result.get("stats_by_plan_type")
         elif tool_name == "get_contract_sentiment":
             statistics = [row for row in (result.get("statistics") or []) if isinstance(row, dict)]
             out["errors"] = result.get("errors")

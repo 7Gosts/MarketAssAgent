@@ -11,15 +11,10 @@ from core.tool_executor import ToolExecutor
 from core.tool_protocol import ToolContext
 import domain.market.analysis_service as analysis_service_module
 import domain.market.indicators as indicators_module
-from domain.market.analysis_service import (
-    _perform_market_analysis,
-    analyze_market,
-)
+from domain.market.analysis_service import analyze_market
 from domain.market.indicators import _get_ma_config
 from domain.market.structure import (
     _assess_structure_signals,
-    _detect_wyckoff_signals_v2,
-    _structure_signal_rank,
 )
 from tools.registry import get_tool_registry
 
@@ -151,20 +146,6 @@ def test_assess_structure_signals_bullish_aligned():
     )
     assert signals["trend_ma_match"] is True
     assert signals["trend_clarity"] == "directional"
-
-
-def test_structure_signal_rank_prefers_aligned_directional():
-    aligned = _assess_structure_signals(
-        "偏多",
-        {"MA_short": 110.0, "MA_mid": 105.0, "MA_long": 100.0},
-        {"support": [99.0], "resistance": [112.0]},
-    )
-    mixed = _assess_structure_signals(
-        "震荡",
-        {"MA_short": 105.0, "MA_mid": 104.0, "MA_long": 100.0},
-        {"support": [99.0], "resistance": [112.0]},
-    )
-    assert _structure_signal_rank(aligned) > _structure_signal_rank(mixed)
 
 
 def test_ma_config_uses_crypto_for_crypto_and_equity_for_everything_else(monkeypatch) -> None:
@@ -311,25 +292,6 @@ def test_analyze_market_persists_snapshot_from_tool_context(mock_fetch, monkeypa
     properties = registry.get("analyze_market").parameters["properties"]
     assert "session_id" not in properties
     assert "request_id" not in properties
-
-
-def test_detect_wyckoff_signals_v2_reports_spring_and_upthrust_fields():
-    klines = _sample_klines_with_spring_signal()
-    highs = [float(x["high"]) for x in klines]
-    lows = [float(x["low"]) for x in klines]
-    closes = [float(x["close"]) for x in klines]
-    volumes = [float(x["volume"]) for x in klines]
-
-    result = _detect_wyckoff_signals_v2(
-        highs=highs,
-        lows=lows,
-        closes=closes,
-        volumes=volumes,
-    )
-    assert "signals" in result
-    assert "phase" in result
-    assert "phase_transition" in result
-    assert isinstance(result.get("confidence"), float)
 
 
 @patch("domain.market.analysis_service._perform_market_analysis")

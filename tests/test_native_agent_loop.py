@@ -87,7 +87,7 @@ def test_native_loop_executes_tool_and_returns_final_answer() -> None:
         "request_id": "request_1",
         "user_text": "status",
     }
-    assert result["recommendation"]["text"] == "订单仍在等待触发。"
+    assert result["messages"][-1].content == "订单仍在等待触发。"
     assert result["metadata"]["token_usage"]["total_tokens"] == 8
 
 
@@ -119,7 +119,7 @@ def test_native_loop_returns_rejection_to_model_without_executing_tool() -> None
 
     assert called is False
     assert llm.requests[1]["messages"][-1].tool_call_id == "bad_1"
-    assert result["recommendation"]["text"] == "无法执行该工具。"
+    assert result["messages"][-1].content == "无法执行该工具。"
 
 
 def test_native_loop_stops_at_max_steps() -> None:
@@ -142,7 +142,7 @@ def test_native_loop_stops_at_max_steps() -> None:
     result = asyncio.run(loop.run(_state()))
 
     assert result["error"] == "agent_loop_limit"
-    assert "最大步骤" in result["recommendation"]["text"]
+    assert "最大步骤" in result["messages"][-1].content
 
 
 def test_native_loop_persists_write_before_execute_tool_protocol(tmp_path: Path) -> None:
@@ -270,7 +270,7 @@ def test_compaction_after_tool_does_not_repeat_execution(tmp_path: Path, monkeyp
         with pytest.raises(ContextOverflow):
             asyncio.run(loop.run(state))
     else:
-        assert asyncio.run(loop.run(state))["recommendation"]["text"] == "done"
+        assert asyncio.run(loop.run(state))["messages"][-1].content == "done"
     assert executions == [True]
     assert not llm.responses
     events = store.read_branch(scope=scope, session_id=scope.session_id)

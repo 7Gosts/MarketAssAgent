@@ -63,18 +63,6 @@ class ToolExecutor:
                 result={"status": "error", "error": "tool_execution_failed", "message": str(exc)},
             )
 
-    async def execute_many(
-        self,
-        calls: list[ToolCall] | tuple[ToolCall, ...],
-        *,
-        context: ToolContext,
-        allowed_names: set[str],
-    ) -> list[Message]:
-        results: list[Message] = []
-        for call in calls:
-            results.append(await self.execute(call, context=context, allowed_names=allowed_names))
-        return results
-
 
 async def invoke_tool(spec: ToolSpec, arguments: dict[str, Any], context: ToolContext) -> Any:
     kwargs = dict(arguments)

@@ -20,6 +20,24 @@ def _database(monkeypatch, tmp_path: Path):
     return TestingSession
 
 
+def _daily_payload(direction: str = "long", bars: int = 70) -> dict:
+    """构造一段已收盘日线：long 逐根上涨并不断突破前 55 根高点，short 逐根下跌，none 横盘且从未突破。"""
+    step = {"long": 2.0, "short": -2.0}.get(direction, 0.0)
+    first = datetime(2026, 10, 1, tzinfo=timezone.utc) - timedelta(days=bars)
+    return {"status": "success", "market": "crypto", "data": [
+        {
+            "time": (first + timedelta(days=index)).isoformat(),
+            "open": 300 + step * index, "high": 301 + step * index,
+            "low": 299 + step * index, "close": 300 + step * index,
+        }
+        for index in range(bars)
+    ]}
+
+
+def _daily_fetcher(direction: str = "long"):
+    return lambda *, symbol, interval: _daily_payload(direction) if interval == "1d" else {"status": "error"}
+
+
 def test_start_plan_monitor_is_idempotent_and_does_not_create_an_order(monkeypatch, tmp_path: Path):
     TestingSession = _database(monkeypatch, tmp_path)
     scope = ConversationScope(
@@ -37,6 +55,7 @@ def test_start_plan_monitor_is_idempotent_and_does_not_create_an_order(monkeypat
         "direction": "short",
         "entry_zone_low": 2267,
         "entry_zone_high": 2282,
+        "daily_fetcher": _daily_fetcher("long"),
     }
 
     first = tracking.start_plan_monitor(**kwargs)
@@ -52,13 +71,16 @@ def test_start_plan_monitor_is_idempotent_and_does_not_create_an_order(monkeypat
         assert event.idea_id == first["plan_id"]
         assert first["entry_zone"] == [2267, 2282]
         assert first["trigger_rule"] == (
-            "做空反抽确认：①至少一根15m K线收盘价低于观察区下沿 2267；"
+            "做空反抽确认：①至少一根4h K线收盘价低于观察区下沿 2267；"
             "②之后一根K线的前收仍低于 2267，且最高价触及观察区 2267–2282；"
             "③该触区K线或之后的K线收盘价低于 2267 时触发。"
         )
-        assert first["interval"] == "15m"
+        # 日线方向向上而计划做空：逆势计划，默认 4h、24 小时。
+        assert first["interval"] == "4h"
+        assert first["plan_type"] == "counter"
+        assert first["risk_pct"] == 0.5
         idea = session.query(JournalIdea).one()
-        assert idea.valid_until - idea.created_at == timedelta(hours=8)
+        assert idea.valid_until - idea.created_at == timedelta(hours=24)
     finally:
         session.close()
 
@@ -80,6 +102,7 @@ def test_new_plan_can_use_72_hours_and_4h_without_replacing_existing_plan(monkey
         direction="short",
         entry_zone_low=2267,
         entry_zone_high=2282,
+        daily_fetcher=_daily_fetcher("long"),
     )
     second = tracking.start_plan_monitor(
         session_id="sess_1",
@@ -92,6 +115,7 @@ def test_new_plan_can_use_72_hours_and_4h_without_replacing_existing_plan(monkey
         condition="zone_breakout",
         interval="4h",
         valid_hours=72,
+        daily_fetcher=_daily_fetcher("long"),
     )
 
     assert first["status"] == "active"
@@ -105,7 +129,7 @@ def test_new_plan_can_use_72_hours_and_4h_without_replacing_existing_plan(monkey
     try:
         ideas = session.query(JournalIdea).order_by(JournalIdea.created_at, JournalIdea.id).all()
         assert len(ideas) == 2
-        assert [idea.interval for idea in ideas] == ["15m", "4h"]
+        assert [idea.interval for idea in ideas] == ["4h", "4h"]
         assert ideas[1].valid_until - ideas[1].created_at == timedelta(hours=72)
     finally:
         session.close()
@@ -120,8 +144,69 @@ def test_new_plan_can_use_72_hours_and_4h_without_replacing_existing_plan(monkey
         entry_zone_high=2283,
         interval="30m",
         valid_hours=73,
+        daily_fetcher=_daily_fetcher("long"),
     )
     assert rejected["status"] == "error"
+
+
+def test_plan_type_follows_daily_channel_direction(monkeypatch, tmp_path: Path):
+    _database(monkeypatch, tmp_path)
+    scope = ConversationScope(
+        transport="feishu",
+        tenant_id="tenant_1",
+        visibility_scope="private",
+        visibility_scope_id="ou_user_1",
+        actor_id="ou_user_1",
+    )
+
+    def create(request_id, direction, daily_fetcher, **extra):
+        return tracking.start_plan_monitor(
+            session_id="sess_1", request_id=request_id, scope=scope, symbol="ETH_USDT",
+            direction=direction, entry_zone_low=2267, entry_zone_high=2282,
+            daily_fetcher=daily_fetcher, **extra,
+        )
+
+    trend = create("req_trend", "short", _daily_fetcher("short"))
+    counter = create("req_counter", "long", _daily_fetcher("short"))
+    unlabeled = create("req_none", "short", _daily_fetcher("none"))
+
+    def failing_fetcher(*, symbol, interval):
+        raise RuntimeError("daily data unavailable")
+
+    failed = create("req_failed", "short", failing_fetcher)
+
+    # 方向与日线通道方向一致为顺势：默认有效期 72 小时、单笔风险 1%。
+    assert (trend["plan_type"], trend["plan_type_label"], trend["risk_pct"]) == ("trend", "顺势计划", 1.0)
+    trend_until = datetime.fromisoformat(trend["valid_until"])
+    counter_until = datetime.fromisoformat(counter["valid_until"])
+    assert abs((trend_until - counter_until) - timedelta(hours=48)) < timedelta(minutes=5)
+    # 方向相反为逆势；没有方向或取不到日线数据时为未标注，默认参数与逆势相同。
+    assert counter["plan_type"] == "counter"
+    assert (unlabeled["plan_type"], unlabeled["risk_pct"]) == ("unlabeled", 0.5)
+    assert (failed["plan_type"], failed["status"]) == ("unlabeled", "active")
+
+
+def test_daily_monitor_interval_is_limited_to_trend_plans(monkeypatch, tmp_path: Path):
+    _database(monkeypatch, tmp_path)
+    scope = ConversationScope(
+        transport="feishu",
+        tenant_id="tenant_1",
+        visibility_scope="private",
+        visibility_scope_id="ou_user_1",
+        actor_id="ou_user_1",
+    )
+
+    def create(request_id, direction, daily_direction):
+        return tracking.start_plan_monitor(
+            session_id="sess_1", request_id=request_id, scope=scope, symbol="ETH_USDT",
+            direction=direction, entry_zone_low=2267, entry_zone_high=2282,
+            interval="1d", daily_fetcher=_daily_fetcher(daily_direction),
+        )
+
+    assert create("req_1", "short", "short")["interval"] == "1d"
+    rejected = create("req_2", "short", "long")
+    assert rejected["status"] == "error"
+    assert "日线监控只用于顺势计划" in rejected["message"]
 
 
 def test_4h_monitor_waits_for_closed_candle_and_fetches_selected_interval(monkeypatch, tmp_path: Path):
@@ -241,6 +326,7 @@ def test_plan_monitor_cancellation_is_scoped_to_its_session(monkeypatch, tmp_pat
         entry_zone_low=2267,
         entry_zone_high=2282,
         valid_hours=8,
+        daily_fetcher=_daily_fetcher("long"),
     )
 
     assert tracking.cancel_plan_monitor(
@@ -275,6 +361,7 @@ def test_questioning_plan_does_not_cancel_it_without_explicit_user_instruction(m
         entry_zone_low=1652.32,
         entry_zone_high=1654.32,
         interval="1h",
+        daily_fetcher=_daily_fetcher("long"),
     )
 
     result = tracking.cancel_plan_monitor(

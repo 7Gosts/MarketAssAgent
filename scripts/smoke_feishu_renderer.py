@@ -16,7 +16,6 @@ for path in (ROOT / "runtime", ROOT / "src", ROOT):
 from infrastructure.adapters.feishu_adapter import (
     get_tenant_access_token,
     send_interactive_message,
-    send_post_message,
 )
 from config.runtime_config import get_analysis_config
 from infrastructure.adapters.renderers.feishu_renderer import FeishuRenderer
@@ -80,21 +79,6 @@ async def _send_interactive(
     )
 
 
-async def _send_post(
-    receive_id: str,
-    receive_id_type: str,
-    text: str,
-) -> dict[str, Any]:
-    app_id, app_secret = _resolve_app_credentials()
-    token = await get_tenant_access_token(app_id=app_id, app_secret=app_secret)
-    return await send_post_message(
-        tenant_access_token=token,
-        receive_id=receive_id,
-        text=text,
-        receive_id_type=receive_id_type,
-    )
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="Smoke test Feishu renderer without booting app.")
     parser.add_argument("--text", default="", help="Inline markdown content.")
@@ -102,49 +86,21 @@ def main() -> None:
     parser.add_argument("--send", action="store_true", help="Send rendered result to Feishu.")
     parser.add_argument("--receive-id", default="", help="Feishu receive_id (open_id/chat_id).")
     parser.add_argument("--receive-id-type", default="open_id", choices=["open_id", "chat_id"])
-    parser.add_argument(
-        "--send-mode",
-        default="auto",
-        choices=["auto", "interactive", "post"],
-        help="Feishu send mode when --send is enabled.",
-    )
     args = parser.parse_args()
 
     content = _read_content(args)
     renderer = FeishuRenderer()
     rendered = renderer.render(content)
 
-    if isinstance(rendered, dict):
-        render_type = "interactive_payload"
-        interactive_payload = rendered
-    else:
-        render_type = "text"
-        interactive_payload = _build_interactive_payload_from_lark_md(rendered)
+    interactive_payload = _build_interactive_payload_from_lark_md(rendered)
 
-    print(json.dumps({"render_type": render_type, "content_len": len(content)}, ensure_ascii=False))
+    print(json.dumps({"content_len": len(content)}, ensure_ascii=False))
     print(json.dumps({"interactive_preview": interactive_payload}, ensure_ascii=False)[:1200])
 
     if args.send:
         if not args.receive_id:
             raise SystemExit("--send requires --receive-id")
-        if args.send_mode == "interactive":
-            resp = asyncio.run(
-                _send_interactive(args.receive_id, args.receive_id_type, interactive_payload)
-            )
-        elif args.send_mode == "post":
-            text_payload = rendered if isinstance(rendered, str) else content
-            resp = asyncio.run(
-                _send_post(args.receive_id, args.receive_id_type, text_payload)
-            )
-        else:
-            if isinstance(rendered, dict):
-                resp = asyncio.run(
-                    _send_interactive(args.receive_id, args.receive_id_type, interactive_payload)
-                )
-            else:
-                resp = asyncio.run(
-                    _send_post(args.receive_id, args.receive_id_type, rendered)
-                )
+        resp = asyncio.run(_send_interactive(args.receive_id, args.receive_id_type, interactive_payload))
         print(json.dumps({"send_resp": resp}, ensure_ascii=False))
 
 
