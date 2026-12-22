@@ -200,3 +200,65 @@ def test_feishu_adapter_sends_notification_without_the_model(monkeypatch):
     failed = asyncio.run(adapter.send_notification(text="failing", receive_id="ou_alice", receive_id_type="open_id"))
     assert failed["code"] != 0
     assert sent == [("hello", "ou_alice", "open_id")]
+
+
+class RejectingSender:
+    """飞书拒绝了请求（例如接收方无效），重试也不会成功。"""
+
+    def __init__(self):
+        self.calls = []
+
+    async def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        return {"code": -1, "msg": "400 Bad Request", "retryable": False}
+
+
+def test_notice_rejected_by_feishu_is_not_retried(monkeypatch, database):
+    order_id = _open(position_state="pending")
+    repo = PaperTradingRepository()
+    service = PaperTradingService(repository=repo)
+    trades = Trades(repo.get_order_bundle(order_id=order_id).order.created_at)
+    trades.add(99.0)
+    try:
+        service.track_active_orders(session_id="feishu_notices", symbol="ETHUSDT", trade_fetcher=trades)
+        asyncio.run(tracking.deliver_order_notices(repository=repo, notice_sender=RejectingSender()))
+        # 订单通知被放弃，不会每一轮都重试。
+        assert _plan(order_id)["pending_notices"] == []
+    finally:
+        service.close()
+
+    tracking.start_plan_monitor(
+        session_id="feishu_expiry", request_id="req_expiry_rejected", scope=SCOPE, symbol="ETH_USDT", direction="short",
+        entry_zone_low=2274.0, entry_zone_high=2283.0, valid_hours=1,
+        daily_fetcher=lambda **_: {"status": "error"},
+    )
+    after_expiry = datetime.now(timezone.utc) + timedelta(hours=2)
+    sender = RejectingSender()
+    counts = asyncio.run(tracking.run_plan_monitor_cycle(
+        now=after_expiry, market_fetcher=lambda **_: {"status": "success", "data": []}, notice_sender=sender,
+    ))
+    # 到期通知发不出去时，计划照样过期，而不是永远停在有效状态。
+    assert (counts["expired"], counts["failed"]) == (1, 0)
+    assert _monitor_status(database, "P00002") == "expired"
+    assert len(sender.calls) == 1
+
+
+def test_notification_failure_reports_whether_a_retry_can_succeed(monkeypatch):
+    import httpx
+
+    request = httpx.Request("post", "https://open.feishu.cn/open-apis/im/v1/messages")
+
+    async def send_text(self, text, receive_id, receive_id_type):
+        if text == "rejected":
+            raise httpx.HTTPStatusError("Bad Request", request=request, response=httpx.Response(400, request=request))
+        if text == "server error":
+            raise httpx.HTTPStatusError("Server Error", request=request, response=httpx.Response(503, request=request))
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(FeishuAdapter, "_send_text_message", send_text)
+    adapter = FeishuAdapter.__new__(FeishuAdapter)
+    results = [
+        asyncio.run(adapter.send_notification(text=text, receive_id="ou_alice", receive_id_type="open_id"))
+        for text in ("rejected", "server error", "timed out")
+    ]
+    assert [result["retryable"] for result in results] == [False, True, True]

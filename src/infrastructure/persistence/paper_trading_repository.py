@@ -548,11 +548,12 @@ class PaperTradingRepository:
         self.session.rollback()
         return bundles
 
-    def list_closed_orders(self, *, session_id: str) -> list[Any]:
-        """列出会话内全部已平仓订单，供按类型统计成绩；不限制条数，也不按标的和周期过滤。"""
+    def list_closed_orders(self, *, session_id: str, symbol: str = "", interval: str = "") -> list[Any]:
+        """列出会话内全部已平仓订单，供按类型统计成绩；筛选范围与台账里的订单列表相同，不限制条数。"""
         clean_session = _clean_text(session_id)
         if not clean_session:
             return []
+        symbol_key = normalize_snapshot_symbol(symbol)
         return (
             self.session.query(
                 PaperOrder.order_id.label("order_id"),
@@ -565,6 +566,8 @@ class PaperTradingRepository:
             )
             .join(JournalIdea, PaperOrder.idea_id == JournalIdea.idea_id)
             .filter(JournalIdea.session_id == clean_session, PaperOrder.status == "closed")
+            .filter(PaperOrder.symbol_key == symbol_key if symbol_key else True)
+            .filter(PaperOrder.interval == _clean_text(interval) if _clean_text(interval) else True)
             .order_by(PaperOrder.closed_at.asc(), PaperOrder.id.asc())
             .all()
         )

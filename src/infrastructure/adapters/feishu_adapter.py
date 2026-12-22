@@ -259,12 +259,21 @@ class FeishuAdapter:
         receive_id: str,
         receive_id_type: str,
     ) -> Dict[str, Any]:
-        """发送固定文字的后台通知，不经过模型，也不写入会话记录；失败时返回非 0 的 code。"""
+        """发送固定文字的后台通知，不经过模型，也不写入会话记录。
+
+        成功返回 code 0；失败返回非 0 的 code，retryable 表示重试是否有意义（飞书拒绝的请求不会因为重试而成功）。
+        """
         try:
             await self._send_text_message(text, receive_id, receive_id_type)
+        except httpx.HTTPStatusError as e:
+            logger.error(
+                "[FeishuAdapter] 后台通知被飞书拒绝 receive_id=%s status=%s body=%s",
+                _display_id(receive_id), e.response.status_code, e.response.text[:200],
+            )
+            return {"code": -1, "msg": str(e), "retryable": e.response.status_code >= 500}
         except Exception as e:
             logger.exception("[FeishuAdapter] 后台通知发送失败 receive_id=%s", _display_id(receive_id))
-            return {"code": -1, "msg": str(e)}
+            return {"code": -1, "msg": str(e), "retryable": True}
         return {"code": 0, "msg": "success"}
 
     async def handle_plan_monitor_event(

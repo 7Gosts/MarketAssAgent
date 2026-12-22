@@ -579,7 +579,9 @@ def get_journal_status(
             limit=20,
         )
         events.reverse()
-        stats_by_plan_type = _order_stats(repo.list_closed_orders(session_id=session_id))
+        stats_by_plan_type = _order_stats(
+            repo.list_closed_orders(session_id=session_id, symbol=symbol, interval=interval)
+        )
         repo.close()
 
         pending_orders = []

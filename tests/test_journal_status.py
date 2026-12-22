@@ -193,3 +193,6 @@ def test_orders_are_labelled_by_daily_direction_and_scored_by_type(monkeypatch, 
     assert stats["counter"] == {"label": "逆势计划", "count": 1, "win_rate_pct": 0.0, "avg_pnl_pct": -10.0, "avg_r": -1.0, "median_r": -1.0}
     assert stats["unlabeled"] == {"label": "未标注计划", "count": 2, "win_rate_pct": 50.0, "avg_pnl_pct": 0.0, "avg_r": 1.0, "median_r": 1.0}
     assert get_journal_status(**{"session_id": "another_session"})["stats_by_plan_type"]["trend"]["count"] == 0
+    # 分类型成绩与订单列表使用相同的筛选范围。
+    btc = get_journal_status(**{"session_id": session_id, "symbol": "BTC_USDT"})["stats_by_plan_type"]
+    assert [btc[plan_type]["count"] for plan_type in ("trend", "counter", "unlabeled")] == [1, 0, 0]

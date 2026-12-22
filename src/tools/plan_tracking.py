@@ -652,16 +652,19 @@ async def _send_fixed_notice(
     text: str,
     destination: dict[str, str] | None,
     message_id: str,
-) -> bool:
+) -> tuple[bool, bool]:
+    """返回 (是否送达, 失败后是否值得重试)。"""
     if notice_sender is None or destination is None:
         logger.error("后台通知无法发送 message_id=%s configured=%s", message_id, notice_sender is not None)
-        return False
+        return False, True
     try:
         result = await notice_sender(text=text, destination=destination, message_id=message_id)
     except Exception:
         logger.exception("后台通知发送失败 message_id=%s", message_id)
-        return False
-    return int(result.get("code", -1)) == 0
+        return False, True
+    if int(result.get("code", -1)) == 0:
+        return True, True
+    return False, bool(result.get("retryable", True))
 
 
 async def deliver_order_notices(
@@ -692,18 +695,21 @@ async def deliver_order_notices(
         while notices and destination is not None:
             notice = notices[0]
             event_type = notice["event_type"]
-            sent = await _send_fixed_notice(
+            sent, retryable = await _send_fixed_notice(
                 notice_sender,
                 text=build_order_notification(bundle.order, plan_of(bundle.idea), event_type),
                 destination=destination,
                 message_id=f"{order_id}_{event_type}_{notice['attempt']}",
             )
             if not sent:
-                notice["attempt"] = int(notice.get("attempt") or 1) + 1
                 counts["failed"] += 1
-                break
+                if retryable:
+                    notice["attempt"] = int(notice.get("attempt") or 1) + 1
+                    break
+                # 飞书拒绝了这条通知，重试也不会成功：记日志后放弃它。
+                logger.error("后台通知被放弃 message_id=%s", f"{order_id}_{event_type}_{notice['attempt']}")
             notices.pop(0)
-            counts["sent"] += 1
+            counts["sent"] += int(sent)
         # 建立时没有记录会话的订单不发送通知，直接清除。
         if destination is None:
             notices.clear()
@@ -828,15 +834,15 @@ async def run_plan_monitor_cycle(
             if valid_until is not None:
                 valid_until = _as_utc(valid_until)
                 if valid_until <= current:
-                    # 一直没有触发的计划到期时先通知，通知送达后才标记为过期；失败则下一轮重试。
+                    # 一直没有触发的计划到期时先通知，通知送达后才标记为过期；发送失败且值得重试时留到下一轮。
                     attempt = int(monitor.get("expiry_notice_attempt") or 1)
-                    delivered = await _send_fixed_notice(
+                    delivered, retryable = await _send_fixed_notice(
                         notice_sender,
                         text=build_plan_expired_notification(plan),
                         destination=monitor.get("destination"),
                         message_id=f"{plan['plan_id']}_expired_{attempt}",
                     )
-                    if not delivered and monitor.get("destination"):
+                    if not delivered and retryable and monitor.get("destination"):
                         monitor["expiry_notice_attempt"] = attempt + 1
                         _save_monitor(plan)
                         counts["failed"] += 1
