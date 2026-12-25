@@ -14,13 +14,14 @@ import statistics
 from typing import Any, Callable, Dict
 
 from core.conversation_scope import ConversationScope
+from domain.market.indicators import INTERVAL_PERIODS
 from domain.trading.paper_trading_service import CRYPTO_MARKETS
 from infrastructure.persistence.paper_trading_repository import (
     CreateTrackedOrderCommand,
     PaperTradingRepository,
     plan_of,
 )
-from tools.plan_tracking import PLAN_TYPE_LABELS, feishu_destination, label_by_daily_direction
+from tools.plan_tracking import PLAN_TYPE_LABELS, feishu_destination, label_by_interval
 
 
 def _normalize_direction(value: Any) -> str:
@@ -153,6 +154,18 @@ def _unresolved_order(asset_text: str, resolution: dict[str, Any]) -> dict[str, 
     }
 
 
+def _order_interval(interval: Any, resolution: dict[str, Any]) -> str:
+    """订单的分析周期：订单类型、初始止损和跟踪止损都用这个周期的同一套指标。
+
+    没有指定或无法识别时，加密货币按 4h，其他市场按 1d。
+    """
+    value = str(interval or "").strip().lower()
+    if value in INTERVAL_PERIODS:
+        return value
+    is_crypto = str(resolution.get("market") or "").lower() in CRYPTO_MARKETS
+    return "4h" if is_crypto else "1d"
+
+
 def _build_prepared_order(
     *,
     asset_text: str,
@@ -231,7 +244,7 @@ def _build_prepared_order(
             ),
         }
 
-    interval_value = str(interval or "manual").strip() or "manual"
+    interval_value = _order_interval(interval, resolution)
     simulate_args = {
         "session_id": session_id,
         "symbol": resolution["symbol"],
@@ -275,7 +288,7 @@ def prepare_simulated_order(
     take_profit: float | None = None,
     position_size: float | None = None,
     session_id: str = "default",
-    interval: str = "manual",
+    interval: str = "",
     request_id: str = "",
     source_snapshot_id: str = "",
     position_state: str = "pending",
@@ -353,13 +366,13 @@ def simulate_open_position(
     take_profit: float | None = None,
     position_size: float | None = None,
     session_id: str = "default",
-    interval: str = "manual",
+    interval: str = "",
     request_id: str = "",
     source_snapshot_id: str = "",
     position_state: str = "pending",
     valid_until: str = "",
     strategy_reason: str = "",
-    daily_fetcher: Callable[..., Dict[str, Any]] | None = None,
+    market_fetcher: Callable[..., Dict[str, Any]] | None = None,
     exit_style: str | None = None,
     scope: ConversationScope | None = None,
 ) -> Dict[str, Any]:
@@ -368,13 +381,14 @@ def simulate_open_position(
     Args:
         symbol: 标的代码
         direction: 方向 (long/short)
+        interval: 下单时的分析周期；订单类型按该周期 55 根通道方向标注，跟踪止损也按该周期计算；不传时加密货币按 4h、其他市场按 1d
         entry_price: 入场价格
         stop_loss: 止损价格
         take_profit: 止盈价格；使用跟踪止损时可以不填
         position_size: 仓位数量；例如 ETH 的 0.2，未提供时不记录
         session_id: 会话标识
         position_state: pending 表示等待入场/挂单，open 表示已经开仓/已成交
-        daily_fetcher: 取日线行情的函数，用于按代码标注订单类型
+        market_fetcher: 取 K 线的函数，用于按代码标注订单类型
         exit_style: 退出方式，trailing_stop 或 fixed_target；未指定时按类型、止盈和市场决定，见返回结果
         scope: 下单时所在的会话，成交和平仓通知发回这个会话
 
@@ -386,10 +400,11 @@ def simulate_open_position(
         if resolution.get("status") != "exact_match":
             return {**_unresolved_order(symbol, resolution), "idea_id": None, "order_id": None, "created": False}
 
-        # 订单类型由程序标注。计划提醒与模拟单互不关联，订单不保存计划编号。
-        label = label_by_daily_direction(_normalize_direction(direction), symbol, daily_fetcher)
-        plan_type = label["plan_type"]
+        # 订单类型由程序按订单分析周期的 55 根通道方向标注。计划提醒与模拟单互不关联，订单不保存计划编号。
         is_crypto = str(resolution.get("market") or "").lower() in CRYPTO_MARKETS
+        analysis_interval = _order_interval(interval, resolution)
+        label = label_by_interval(_normalize_direction(direction), symbol, analysis_interval, market_fetcher)
+        plan_type = label["plan_type"]
         if exit_style is None:
             # 没有填止盈的顺势加密货币订单用跟踪止损；填了止盈的订单和其他订单按给定的止盈价退出。
             exit_style = (
@@ -579,7 +594,9 @@ def get_journal_status(
             limit=20,
         )
         events.reverse()
-        stats_by_plan_type = _order_stats(repo.list_closed_orders(session_id=session_id))
+        stats_by_plan_type = _order_stats(
+            repo.list_closed_orders(session_id=session_id, symbol=symbol, interval=interval)
+        )
         repo.close()
 
         pending_orders = []

@@ -17,7 +17,7 @@ from infrastructure.persistence.paper_trading_repository import (
 )
 from infrastructure.persistence.models import Base
 from tools.sim_account import get_journal_status, simulate_open_position
-from tests.test_plan_tracking import _daily_payload
+from tests.test_plan_tracking import _channel_payload
 
 
 def test_journal_status_can_filter_symbol_and_interval(monkeypatch, tmp_path: Path):
@@ -100,13 +100,13 @@ def test_journal_status_can_filter_symbol_and_interval(monkeypatch, tmp_path: Pa
 
 
 @pytest.fixture(autouse=True)
-def _no_daily_fetch(monkeypatch):
-    """开模拟单时会请求日线以标注类型；测试不访问网络。"""
+def _no_market_fetch(monkeypatch):
+    """开模拟单时会请求该周期的 K 线以标注类型；测试不访问网络。"""
     monkeypatch.setattr(plan_tracking, "fetch_market_data", lambda **_: {"status": "error"})
 
 
-def _daily_fetcher(direction: str):
-    return lambda **_: _daily_payload(direction)
+def _market_fetcher(direction: str):
+    return lambda **_: _channel_payload(direction)
 
 
 def _close(order_id: str, *, pnl_pct: float) -> None:
@@ -131,7 +131,7 @@ def _close(order_id: str, *, pnl_pct: float) -> None:
         repo.close()
 
 
-def test_orders_are_labelled_by_daily_direction_and_scored_by_type(monkeypatch, tmp_path: Path):
+def test_orders_are_labelled_by_their_interval_channel_and_scored_by_type(monkeypatch, tmp_path: Path):
     engine = create_engine(f"sqlite:///{tmp_path / 'order_types.sqlite3'}")
     TestingSession = sessionmaker(bind=engine)
     Base.metadata.create_all(bind=engine)
@@ -139,23 +139,23 @@ def test_orders_are_labelled_by_daily_direction_and_scored_by_type(monkeypatch, 
     session_id = "feishu_order_types"
 
     def failing_fetcher(**_):
-        raise TimeoutError("daily klines unavailable")
+        raise TimeoutError("klines unavailable")
 
     opened = [
         simulate_open_position(**{
             "session_id": session_id, "symbol": "BTC_USDT", "direction": "long",
             "entry_price": 100.0, "stop_loss": 90.0, "position_state": "open",
-            "daily_fetcher": _daily_fetcher("long"),
+            "market_fetcher": _market_fetcher("long"),
         }),
         simulate_open_position(**{
             "session_id": session_id, "symbol": "ETH_USDT", "direction": "short",
             "entry_price": 100.0, "stop_loss": 110.0, "take_profit": 70.0, "position_state": "open",
-            "daily_fetcher": _daily_fetcher("long"),
+            "market_fetcher": _market_fetcher("long"),
         }),
         simulate_open_position(**{
             "session_id": session_id, "symbol": "SOL_USDT", "direction": "long",
             "entry_price": 100.0, "stop_loss": 95.0, "take_profit": 120.0, "position_state": "open",
-            "daily_fetcher": failing_fetcher,
+            "market_fetcher": failing_fetcher,
         }),
     ]
     assert [order["plan_type"] for order in opened] == ["trend", "counter", "unlabeled"]
@@ -193,3 +193,34 @@ def test_orders_are_labelled_by_daily_direction_and_scored_by_type(monkeypatch, 
     assert stats["counter"] == {"label": "逆势计划", "count": 1, "win_rate_pct": 0.0, "avg_pnl_pct": -10.0, "avg_r": -1.0, "median_r": -1.0}
     assert stats["unlabeled"] == {"label": "未标注计划", "count": 2, "win_rate_pct": 50.0, "avg_pnl_pct": 0.0, "avg_r": 1.0, "median_r": 1.0}
     assert get_journal_status(**{"session_id": "another_session"})["stats_by_plan_type"]["trend"]["count"] == 0
+    # 分类型成绩与订单列表使用相同的筛选范围。
+    btc = get_journal_status(**{"session_id": session_id, "symbol": "BTC_USDT"})["stats_by_plan_type"]
+    assert [btc[plan_type]["count"] for plan_type in ("trend", "counter", "unlabeled")] == [1, 0, 0]
+
+
+def test_order_type_and_interval_follow_the_orders_own_interval(monkeypatch, tmp_path: Path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'order_interval.sqlite3'}")
+    TestingSession = sessionmaker(bind=engine)
+    Base.metadata.create_all(bind=engine)
+    monkeypatch.setattr(repo_module, "get_session", lambda: TestingSession())
+
+    def by_interval(direction_by_interval: dict[str, str]):
+        return lambda *, symbol, interval: _channel_payload(direction_by_interval.get(interval, "none"))
+
+    # 4h 通道向上，1d 通道向下：订单的类型只按它自己的分析周期判断，不换周期。
+    fetch = by_interval({"4h": "long", "1d": "short"})
+    base = {"session_id": "feishu_interval_types", "symbol": "ETH_USDT", "direction": "long",
+            "entry_price": 100.0, "stop_loss": 90.0, "position_state": "open", "market_fetcher": fetch}
+    four_hour = simulate_open_position(**{**base, "interval": "4h", "request_id": "r1"})
+    daily = simulate_open_position(**{**base, "interval": "1d", "take_profit": 130.0, "request_id": "r2"})
+    # 没有指定分析周期：加密货币默认 4h，订单的分析周期也记录为 4h。
+    defaulted = simulate_open_position(**{**base, "request_id": "r3"})
+
+    assert (four_hour["plan_type"], daily["plan_type"], defaulted["plan_type"]) == ("trend", "counter", "trend")
+    repo = PaperTradingRepository()
+    try:
+        assert repo.get_order_bundle(order_id=four_hour["order_id"]).order.interval == "4h"
+        assert repo.get_order_bundle(order_id=daily["order_id"]).order.interval == "1d"
+        assert repo.get_order_bundle(order_id=defaulted["order_id"]).order.interval == "4h"
+    finally:
+        repo.close()

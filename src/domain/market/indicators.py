@@ -10,6 +10,16 @@ from config.runtime_config import get_ma_system
 CHANNEL_LOOKBACK = 55
 ATR_PERIOD = 22
 ATR_STOP_MULTIPLE = 3.0  # 止损和跟踪止损使用的 ATR 倍数
+# 行情分析支持的周期与每根 K 线的时长，用于判断 K 线是否已收盘。
+INTERVAL_PERIODS = {
+    "1m": timedelta(minutes=1),
+    "5m": timedelta(minutes=5),
+    "15m": timedelta(minutes=15),
+    "1h": timedelta(hours=1),
+    "4h": timedelta(hours=4),
+    "1d": timedelta(days=1),
+    "1w": timedelta(weeks=1),
+}
 
 def _get_ma_config(symbol: str, *, market: str = "") -> dict[str, int]:
     """加密货币使用 crypto 参数，其余资产统一使用 equity 参数。"""
@@ -168,21 +178,21 @@ def wilder_atr(klines: list[dict[str, Any]], period: int = ATR_PERIOD) -> float 
     return atr
 
 
-def higher_timeframe_facts(klines: list[dict[str, Any]], *, now: datetime, period: timedelta) -> dict[str, Any] | None:
-    """大周期事实：通道方向、55 根通道上下沿、ATR。只使用已收盘 K 线；数据不足时返回 None。"""
+def channel_facts(klines: list[dict[str, Any]], *, now: datetime, period: timedelta) -> dict[str, Any] | None:
+    """一个周期的通道事实：55 根通道的方向、上下沿和 ATR。只使用已收盘 K 线；数据不足时返回 None。"""
     closed = closed_klines(klines, now=now, period=period)
     if len(closed) < CHANNEL_LOOKBACK + 1:
         return None
+    atr = wilder_atr(closed)
     window = closed[-CHANNEL_LOOKBACK:]
     highs = [_safe_float(row.get("high", row.get("最高"))) for row in window]
     lows = [_safe_float(row.get("low", row.get("最低"))) for row in window]
-    atr = wilder_atr(closed)
-    if None in highs or None in lows or atr is None:
+    if atr is None or None in highs or None in lows:
         return None
     return {
         "direction": channel_direction(closed),
-        "channel_high": _round_price(max(highs)),
-        "channel_low": _round_price(min(lows)),
+        "high": _round_price(max(highs)),
+        "low": _round_price(min(lows)),
         "atr": _round_price(atr),
         "lookback": CHANNEL_LOOKBACK,
     }

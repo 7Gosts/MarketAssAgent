@@ -48,6 +48,7 @@ def compact_tool_result(tool_name: str, result: Any) -> Any:
                         "current_price": analysis.get("current_price"),
                         "ma_alignment": analysis.get("ma_alignment"),
                         "ma_regime": analysis.get("ma_regime"),
+                        "channel": analysis.get("channel"),
                         "level_zones_v1": {
                             role: [
                                 {"low": zone.get("low"), "high": zone.get("high")}

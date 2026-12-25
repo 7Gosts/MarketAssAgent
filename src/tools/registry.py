@@ -192,11 +192,11 @@ def _build_specs() -> list[ToolSpec]:
         "stop_loss": _number("止损价格"),
         "take_profit": _number("止盈价格；退出方式为 fixed_target 时必填"),
         "exit_style": _string(
-            "退出方式：trailing_stop 按日线 ATR 跟踪止损，fixed_target 固定止盈",
+            "退出方式：trailing_stop 按下单时分析周期的 ATR 跟踪止损，fixed_target 固定止盈",
             enum=["trailing_stop", "fixed_target"],
         ),
         "position_size": _number("正数仓位数量"),
-        "interval": _string("订单观察周期"),
+        "interval": _string("下单时的分析周期，订单类型和跟踪止损都按这个周期；不传时加密货币按 4h，其他市场按 1d", enum=["15m", "1h", "4h", "1d"]),
         "source_snapshot_id": _string("来源分析快照 ID"),
         "position_state": _string("pending 表示普通限价挂单，open 表示已成交", enum=["pending", "open"]),
         "valid_until": _string("订单有效期 ISO 时间"),
@@ -210,8 +210,9 @@ def _build_specs() -> list[ToolSpec]:
             name="analyze_market",
             description=(
                 "统一行情分析入口，返回类型稳定的行情事实。"
-                "请求 1d 时，analysis 里包含 higher_timeframe：日线 55 根通道的方向 direction、"
-                "通道上下沿 channel_high/channel_low 和日线 ATR atr，用于判断计划是顺势还是逆势。"
+                "每个 analysis 包含 channel：所请求周期 55 根通道的方向 direction、上下沿 high/low 和 22 根 ATR atr，"
+                "用于判断计划是顺势还是逆势，也是突破类计划的默认位置。"
+                "判断顺势或逆势只用所请求周期的通道，不要用其他周期代替；K 线不足时没有 channel，此时不要自行判断顺势或逆势。"
             ),
             parameters=_object_schema({
                 **symbol_interval,
@@ -309,7 +310,7 @@ def _build_specs() -> list[ToolSpec]:
         ToolSpec(
             name="simulate_open_position",
             description=(
-                "创建模拟跟踪单并写入正式账本。订单类型由程序按方向与日线通道方向是否一致标注（顺势、逆势或未标注），写在返回结果里。"
+                "创建模拟跟踪单并写入正式账本。订单类型由程序按方向与下单时分析周期的 55 根通道方向是否一致标注（顺势、逆势或未标注），写在返回结果里；未指定分析周期时，加密货币按 4h，其他市场按 1d。"
                 "退出方式未指定时：没有填止盈的顺势加密货币订单使用跟踪止损；填了止盈的订单和其他订单使用固定止盈。"
             ),
             parameters=_object_schema(
@@ -350,24 +351,33 @@ def _build_specs() -> list[ToolSpec]:
         ToolSpec(
             name="start_plan_monitor",
             description=(
-                "创建后台入场条件提醒，不创建模拟订单。计划类型由程序按方向与日线55根通道方向是否一致标注："
-                "顺势、逆势或未标注；未传周期和有效期时按类型取默认值（顺势4h/72小时，逆势和未标注4h/24小时），"
+                "创建后台入场条件提醒，不创建模拟订单。计划类型由程序按方向与监控周期55根通道方向是否一致标注："
+                "顺势、逆势或未标注；未传周期时默认4h，未传有效期时按类型取默认值（顺势72小时，逆势和未标注24小时），"
                 "可选周期为15m、1h、4h，顺势计划还可以用1d；有效期1到72小时。"
-                "触发模式默认为zone_reclaim（触区后收回）；可选zone_breakout（收盘跨越区间边界，允许从区间内部触发）。"
-                "做空zone_reclaim会先等待一根收盘低于下沿，再等待之后触区并重新收于下沿下方；"
-                "做多条件镜像。zone_breakout只提醒首次跨界，不等待反抽/回踩。"
+                "触发模式默认为zone_reclaim（到达观察区后掉头）：K线最高价（做空）到达或越过观察区下沿、或最低价（做多）到达或越过观察区上沿即为到达"
+                "（影线触及、整根跳空越过观察区也算），"
+                "之后某根已收盘K线收盘回到区间近端边界之外，或收盘价从到达后极值回撤达到阈值（监控周期22根ATR乘以reversal_atr倍，默认0.25），"
+                "任一先发生即提醒；价格曾收盘越过区间远端不作废提醒，提醒里会注明。"
+                "可选zone_breakout（收盘跨越区间边界，允许从区间内部触发），只提醒首次跨界，不等待反抽/回踩；"
+                "突破类计划的观察区默认取行情分析结果里本周期55根通道的边沿（channel.high/low）。"
                 "触发提醒由程序附带计划类型、参考入场价、ATR止损参考价和建议名义仓位。本工具只监控入场条件，不监控失效价；计划到期且从未触发时，后台向建立监控的会话发送到期通知。"
             ),
             parameters=_object_schema({
                 "symbol": _string("规范标的代码，例如 ETH_USDT"),
                 "direction": {"type": "string", "enum": ["long", "short"]},
                 "condition": {
-                    **_string("触发模式：zone_reclaim为触区后收回；zone_breakout为收盘跨越边界", enum=["zone_reclaim", "zone_breakout"]),
+                    **_string("触发模式：zone_reclaim为到达观察区后掉头；zone_breakout为收盘跨越边界", enum=["zone_reclaim", "zone_breakout"]),
                     "default": "zone_reclaim",
+                },
+                "reversal_atr": {
+                    **_number("zone_reclaim的回撤阈值倍数：监控周期22根ATR乘以该倍数；仅zone_reclaim使用"),
+                    "minimum": 0.05,
+                    "maximum": 5,
+                    "default": 0.25,
                 },
                 "entry_zone_low": _number("入场观察区下沿"),
                 "entry_zone_high": _number("入场观察区上沿"),
-                "interval": _string("监控K线周期；不传时按计划类型取默认值", enum=["15m", "1h", "4h", "1d"]),
+                "interval": _string("监控K线周期；不传时默认4h", enum=["15m", "1h", "4h", "1d"]),
                 "valid_hours": {**_integer("计划有效小时数；不传时按计划类型取默认值，范围1到72"), "minimum": 1, "maximum": 72},
             }, required=["symbol", "direction", "entry_zone_low", "entry_zone_high"]),
             execute=start_plan_monitor_with_context,

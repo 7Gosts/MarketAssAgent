@@ -19,27 +19,28 @@ from infrastructure.persistence.paper_trading_repository import plan_of
 from domain.market.indicators import (
     ATR_PERIOD,
     ATR_STOP_MULTIPLE,
-    higher_timeframe_facts,
+    INTERVAL_PERIODS,
+    channel_facts,
     wilder_atr,
 )
 from tools.market_data import fetch_market_data
 
 logger = logging.getLogger(__name__)
 POLL_SECONDS = 15 * 60
-INTERVAL_DURATIONS = {
-    "15m": timedelta(minutes=15),
-    "1h": timedelta(hours=1),
-    "4h": timedelta(hours=4),
-    "1d": timedelta(days=1),
-}
+# 计划提醒可以使用的监控周期，K 线时长统一用行情分析的 INTERVAL_PERIODS。
+MONITOR_INTERVALS = ("15m", "1h", "4h", "1d")
 MAX_VALID_HOURS = 72
 DAILY_INTERVAL = "1d"
+# 回撤阈值的默认倍数：历史回放显示 0.25 倍与 0.5 倍的每笔盈亏没有差别，0.25 倍提醒更早。
+DEFAULT_REVERSAL_ATR = 0.25
+REVERSAL_ATR_RANGE = (0.05, 5.0)
 PLAN_TYPE_LABELS = {"trend": "顺势计划", "counter": "逆势计划", "unlabeled": "未标注计划"}
-# 两类计划的默认参数：顺势与日线方向一致，逆势相反，未标注表示无法判断大周期方向。
+DEFAULT_MONITOR_INTERVAL = "4h"
+# 各类计划的默认参数。顺势表示计划方向与监控周期的 55 根通道方向一致，逆势相反，未标注表示取不到通道方向。
 PLAN_TYPE_DEFAULTS = {
-    "trend": {"interval": "4h", "valid_hours": 72, "risk_pct": 1.0},
-    "counter": {"interval": "4h", "valid_hours": 24, "risk_pct": 0.5},
-    "unlabeled": {"interval": "4h", "valid_hours": 24, "risk_pct": 0.5},
+    "trend": {"valid_hours": 72, "risk_pct": 1.0},
+    "counter": {"valid_hours": 24, "risk_pct": 0.5},
+    "unlabeled": {"valid_hours": 24, "risk_pct": 0.5},
 }
 
 
@@ -62,6 +63,10 @@ def _as_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
+def _optional_float(value: Any) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
 def _monitor_data(idea: JournalIdea) -> dict[str, Any]:
     return dict((idea.meta_json or {}).get("plan_monitor") or {})
 
@@ -78,27 +83,52 @@ def feishu_destination(scope: ConversationScope | None) -> dict[str, str] | None
     return {"receive_id": receive_id, "receive_id_type": receive_id_type}
 
 
-def label_by_daily_direction(
-    direction: str,
+def interval_rows(
     symbol: str,
-    daily_fetcher: Callable[..., dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """请求日线，按“方向与日线通道方向是否一致”标注类型并返回大周期事实；取不到日线方向时标为未标注。"""
+    interval: str,
+    market_fetcher: Callable[..., dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """读取一个周期的 K 线；读取失败时返回空列表。"""
     try:
-        payload = (daily_fetcher or fetch_market_data)(symbol=symbol, interval=DAILY_INTERVAL)
+        payload = (market_fetcher or fetch_market_data)(symbol=symbol, interval=interval)
     except Exception:
-        logger.exception("读取日线以标注类型失败 symbol=%s", symbol)
-        payload = None
-    rows = payload.get("data") or [] if isinstance(payload, dict) and payload.get("status") == "success" else []
-    facts = higher_timeframe_facts(rows, now=_now_utc(), period=INTERVAL_DURATIONS[DAILY_INTERVAL])
-    trend_direction = str((facts or {}).get("direction") or "") or None
+        logger.exception("读取 %s K 线失败 symbol=%s", interval, symbol)
+        return []
+    if not isinstance(payload, dict) or payload.get("status") != "success":
+        return []
+    return list(payload.get("data") or [])
+
+
+def label_by_channel(direction: str, channel: dict[str, Any] | None) -> dict[str, Any]:
+    """按“方向与通道方向是否一致”标注类型；取不到通道方向时标为未标注。"""
+    trend_direction = str((channel or {}).get("direction") or "") or None
     if trend_direction is None:
         plan_type = "unlabeled"
     elif trend_direction == direction:
         plan_type = "trend"
     else:
         plan_type = "counter"
-    return {"plan_type": plan_type, "trend_direction": trend_direction, "higher_timeframe": facts}
+    return {"plan_type": plan_type, "trend_direction": trend_direction, "channel": channel}
+
+
+def label_by_interval_rows(
+    direction: str,
+    interval: str,
+    rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """用已经取到的该周期 K 线，按方向与该周期 55 根通道方向是否一致标注类型。"""
+    channel = channel_facts(rows, now=_now_utc(), period=INTERVAL_PERIODS[interval])
+    return label_by_channel(direction, channel)
+
+
+def label_by_interval(
+    direction: str,
+    symbol: str,
+    interval: str,
+    market_fetcher: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """读取一个周期的 K 线，按方向与该周期 55 根通道方向是否一致标注类型。"""
+    return label_by_interval_rows(direction, interval, interval_rows(symbol, interval, market_fetcher))
 
 
 def start_plan_monitor(
@@ -113,11 +143,14 @@ def start_plan_monitor(
     condition: str = "zone_reclaim",
     interval: str | None = None,
     valid_hours: int | None = None,
-    daily_fetcher: Callable[..., dict[str, Any]] | None = None,
+    reversal_atr: float | None = None,
+    market_fetcher: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Persist an entry alert. It never creates a paper order.
 
-    计划类型由代码按方向与日线通道方向是否一致标注；未传监控周期和有效期时按类型取默认值。
+    计划类型由代码按方向与监控周期的 55 根通道方向是否一致标注；未传有效期时按类型取默认值。
+    reversal_atr 是反转类提醒的回撤阈值倍数（监控周期 ATR 的倍数）。
+    market_fetcher 是可注入的行情读取函数：用于标注类型和创建时估算回撤阈值。
     """
     destination = feishu_destination(scope)
     if destination is None:
@@ -129,8 +162,9 @@ def start_plan_monitor(
     try:
         low, high = float(entry_zone_low), float(entry_zone_high)
         requested_hours = int(valid_hours) if valid_hours is not None else None
+        clean_reversal_atr = float(reversal_atr) if reversal_atr is not None else DEFAULT_REVERSAL_ATR
     except (TypeError, ValueError):
-        return {"status": "error", "message": "入场区间和有效小时数必须是有效数字。"}
+        return {"status": "error", "message": "入场区间、有效小时数和回撤阈值倍数必须是有效数字。"}
     if (
         not clean_symbol
         or clean_direction not in {"long", "short"}
@@ -142,6 +176,11 @@ def start_plan_monitor(
         return {"status": "error", "message": "标的、方向或入场区间无效。"}
     if clean_condition not in {"zone_reclaim", "zone_breakout"}:
         return {"status": "error", "message": "触发模式支持 zone_reclaim 或 zone_breakout。"}
+    # 回撤阈值倍数只对反转类有意义，突破类不校验也不记录。
+    if clean_condition == "zone_reclaim" and not REVERSAL_ATR_RANGE[0] <= clean_reversal_atr <= REVERSAL_ATR_RANGE[1]:
+        return {"status": "error", "message": f"回撤阈值倍数支持 {REVERSAL_ATR_RANGE[0]:g} 到 {REVERSAL_ATR_RANGE[1]:g}。"}
+    if clean_condition == "zone_breakout":
+        clean_reversal_atr = None
     clean_session = str(session_id or "").strip()
     if not clean_session:
         return {"status": "error", "message": "会话范围缺失，无法创建计划提醒。"}
@@ -166,17 +205,25 @@ def start_plan_monitor(
     finally:
         session.close()
 
-    classified = label_by_daily_direction(clean_direction, clean_symbol, daily_fetcher)
+    clean_interval = str(interval or DEFAULT_MONITOR_INTERVAL).strip().lower()
+    if clean_interval not in MONITOR_INTERVALS:
+        return {"status": "error", "message": "监控周期支持 15m、1h、4h 或 1d。"}
+
+    # 标注类型和估算回撤阈值用同一份监控周期 K 线：这就是“一个周期一套指标”。
+    rows = interval_rows(clean_symbol, clean_interval, market_fetcher)
+    classified = label_by_interval_rows(clean_direction, clean_interval, rows)
     plan_type = classified["plan_type"]
     defaults = PLAN_TYPE_DEFAULTS[plan_type]
-    clean_interval = str(interval or defaults["interval"]).strip().lower()
     hours = requested_hours if requested_hours is not None else int(defaults["valid_hours"])
-    if clean_interval not in INTERVAL_DURATIONS:
-        return {"status": "error", "message": "监控周期支持 15m、1h、4h 或 1d。"}
     if clean_interval == DAILY_INTERVAL and plan_type != "trend":
         return {"status": "error", "message": "日线监控只用于顺势计划，请改用 4h 或更短的周期。"}
     if not 1 <= hours <= MAX_VALID_HOURS:
         return {"status": "error", "message": "有效期支持 1 到 72 小时。"}
+
+    # 创建时按监控周期当前 ATR 估算阈值点数，只用于向用户说明；触发时按当时的 ATR 重新计算。
+    threshold, threshold_pct = (None, None)
+    if clean_condition == "zone_reclaim":
+        threshold, threshold_pct = _estimate_reversal_threshold(clean_interval, clean_reversal_atr, rows)
 
     now = _now_utc()
     session = get_session()
@@ -201,12 +248,15 @@ def start_plan_monitor(
                 "status": "active",
                 "condition": clean_condition,
                 "zone_touched": False,
+                "zone_extreme": None,
+                "closed_beyond_zone": False,
+                "reversal_atr": clean_reversal_atr,
                 "last_entry_bar": "",
                 "destination": destination,
                 "conversation_scope": scope.to_meta(),
                 "plan_type": plan_type,
                 "trend_direction": classified["trend_direction"],
-                "higher_timeframe": classified["higher_timeframe"],
+                "channel": classified["channel"],
                 "risk_pct": defaults["risk_pct"],
             }},
             created_at=now,
@@ -234,13 +284,34 @@ def start_plan_monitor(
             created_at=now,
         ))
         session.commit()
-        return _plan_view(idea)
+        view = _plan_view(idea, reversal_threshold=threshold)
+        view["reversal_threshold"] = threshold
+        view["reversal_threshold_pct"] = threshold_pct
+        return view
     except Exception as exc:
         session.rollback()
         logger.exception("创建计划提醒失败")
         return {"status": "error", "message": "创建计划提醒失败，检查数据库连接和配置后重试。"}
     finally:
         session.close()
+
+
+def _estimate_reversal_threshold(
+    interval: str,
+    multiple: float,
+    rows: list[dict[str, Any]],
+) -> tuple[float | None, float | None]:
+    """按监控周期已收盘 K 线的 ATR 估算回撤阈值的点数和相对最新收盘价的百分比；取不到时返回 (None, None)。"""
+    closed = _closed_candles({"data": rows}, _now_utc(), interval) if rows else []
+    atr = wilder_atr(closed)
+    try:
+        price = float(closed[-1]["close"])
+    except (IndexError, KeyError, TypeError, ValueError):
+        price = 0.0
+    if not atr or price <= 0:
+        return None, None
+    threshold = multiple * atr
+    return threshold, threshold / price * 100
 
 
 _CANCEL_ACTION = r"(?:取消|撤销|停止|停掉|关闭|关掉)(?:一下|掉)?"
@@ -343,7 +414,7 @@ def get_plan_monitors(*, session_id: str, symbol: str = "") -> dict[str, Any]:
         session.close()
 
 
-def _plan_view(idea: JournalIdea) -> dict[str, Any]:
+def _plan_view(idea: JournalIdea, *, reversal_threshold: float | None = None) -> dict[str, Any]:
     monitor = _monitor_data(idea)
     interval = idea.interval
     low = float(idea.entry_zone_low)
@@ -351,6 +422,7 @@ def _plan_view(idea: JournalIdea) -> dict[str, Any]:
     direction = idea.side
     condition = str(monitor.get("condition") or "zone_reclaim")
     plan_type = str(monitor.get("plan_type") or "unlabeled")
+    reversal_atr = float(monitor.get("reversal_atr") or DEFAULT_REVERSAL_ATR)
     return {
         "status": str(monitor.get("status") or "active"),
         "plan_id": idea.idea_id,
@@ -363,6 +435,8 @@ def _plan_view(idea: JournalIdea) -> dict[str, Any]:
             interval=interval,
             zone_low=low,
             zone_high=high,
+            reversal_atr=reversal_atr,
+            reversal_threshold=reversal_threshold,
         ),
         "interval": interval,
         "entry_zone": [idea.entry_zone_low, idea.entry_zone_high],
@@ -372,11 +446,13 @@ def _plan_view(idea: JournalIdea) -> dict[str, Any]:
         "plan_type_label": PLAN_TYPE_LABELS[plan_type],
         "trend_direction": monitor.get("trend_direction"),
         "risk_pct": monitor.get("risk_pct", PLAN_TYPE_DEFAULTS["unlabeled"]["risk_pct"]),
+        **({"reversal_atr": reversal_atr} if condition == "zone_reclaim" else {}),
     }
 
 
 def _trigger_rule(
     *, direction: str, condition: str, interval: str, zone_low: float, zone_high: float,
+    reversal_atr: float = DEFAULT_REVERSAL_ATR, reversal_threshold: float | None = None,
 ) -> str:
     if condition == "zone_breakout":
         if direction == "short":
@@ -388,54 +464,69 @@ def _trigger_rule(
             f"单阶段上破提醒：前一根已收线{interval} K线收盘价不高于观察区上沿 {zone_high:g}，"
             f"本根收盘价高于 {zone_high:g} 时触发；不等待之后的回踩。"
         )
+    threshold_text = f"监控周期 {ATR_PERIOD} 根 ATR 乘以 {reversal_atr:g} 倍"
+    if reversal_threshold:
+        threshold_text += f"（当前约 {reversal_threshold:g} 点）"
+    threshold_text += "，取不到 ATR 时只按收盘条件触发"
     if direction == "short":
         return (
-            f"做空反抽确认：①至少一根{interval} K线收盘价低于观察区下沿 {zone_low:g}；"
-            f"②之后一根K线的前收仍低于 {zone_low:g}，且最高价触及观察区 {zone_low:g}–{zone_high:g}；"
-            f"③该触区K线或之后的K线收盘价低于 {zone_low:g} 时触发。"
+            f"做空反抽确认：①监控启动后，{interval} K线最高价到达或越过观察区下沿 {zone_low:g} 即为到达"
+            f"（观察区 {zone_low:g}–{zone_high:g}，影线触及、整根跳空越过观察区也算，到达状态一直保留）；"
+            f"②到达后记录最高价，以下两个条件任一先发生即触发："
+            f"某根已收盘K线收盘价低于观察区下沿 {zone_low:g}，"
+            f"或收盘价从到达后的最高价回撤达到阈值。阈值 = {threshold_text}。"
         )
     return (
-        f"做多回踩确认：①至少一根{interval} K线收盘价高于观察区上沿 {zone_high:g}；"
-        f"②之后一根K线的前收仍高于 {zone_high:g}，且最低价触及观察区 {zone_low:g}–{zone_high:g}；"
-        f"③该触区K线或之后的K线收盘价高于 {zone_high:g} 时触发。"
+        f"做多回踩确认：①监控启动后，{interval} K线最低价到达或越过观察区上沿 {zone_high:g} 即为到达"
+        f"（观察区 {zone_low:g}–{zone_high:g}，影线触及、整根跳空越过观察区也算，到达状态一直保留）；"
+        f"②到达后记录最低价，以下两个条件任一先发生即触发："
+        f"某根已收盘K线收盘价高于观察区上沿 {zone_high:g}，"
+        f"或收盘价从到达后的最低价回升达到阈值。阈值 = {threshold_text}。"
     )
 
 
 def evaluate_zone_reclaim(
     *, direction: str, zone_low: float, zone_high: float, already_touched: bool,
-    previous_close: float | None, candles: list[dict[str, Any]],
+    extreme: float | None, threshold: float, candles: list[dict[str, Any]],
+    closed_beyond_zone: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate a prior close beyond the boundary, zone retest, and rejection close."""
+    """反转类规则：K 线到达观察区后，收盘回到近端边界之外，或收盘价从到达后的极值回撤达到阈值，任一先发生即触发。
+
+    extreme 是到达后的最高价（做空）或最低价（做多）；threshold 是回撤阈值的点数，为 0 时只按收盘条件触发。
+    """
     touched = already_touched
+    beyond = closed_beyond_zone
+    short = direction == "short"
     for candle in candles:
         try:
             high, low, close = float(candle["high"]), float(candle["low"]), float(candle["close"])
         except (KeyError, TypeError, ValueError):
             continue
-        if direction == "short":
-            if (
-                not touched
-                and previous_close is not None
-                and previous_close < zone_low
-                and high >= zone_low
-                and low <= zone_high
-            ):
-                touched = True
-            if touched and close < zone_low:
-                return {"triggered": True, "zone_touched": touched, "candle": candle}
+        if not touched and ((short and high >= zone_low) or (not short and low <= zone_high)):
+            touched = True
+        if not touched:
+            continue
+        if short:
+            extreme = high if extreme is None else max(extreme, high)
+            beyond = beyond or close > zone_high
+            rule = "close_beyond_edge" if close < zone_low else ""
+            retreat = extreme - close
         else:
-            if (
-                not touched
-                and previous_close is not None
-                and previous_close > zone_high
-                and low <= zone_high
-                and high >= zone_low
-            ):
-                touched = True
-            if touched and close > zone_high:
-                return {"triggered": True, "zone_touched": touched, "candle": candle}
-        previous_close = close
-    return {"triggered": False, "zone_touched": touched, "candle": None}
+            extreme = low if extreme is None else min(extreme, low)
+            beyond = beyond or close < zone_low
+            rule = "close_beyond_edge" if close > zone_high else ""
+            retreat = close - extreme
+        if not rule and threshold > 0 and retreat >= threshold:
+            rule = "retracement"
+        if rule:
+            return {
+                "triggered": True, "rule": rule, "zone_touched": touched, "extreme": extreme,
+                "closed_beyond_zone": beyond, "retreat": retreat, "candle": candle,
+            }
+    return {
+        "triggered": False, "rule": "", "zone_touched": touched, "extreme": extreme,
+        "closed_beyond_zone": beyond, "candle": None,
+    }
 
 
 def evaluate_zone_breakout(
@@ -466,7 +557,7 @@ def _closed_candles(
     now: datetime,
     interval: str,
 ) -> list[dict[str, Any]]:
-    duration = INTERVAL_DURATIONS[interval]
+    duration = INTERVAL_PERIODS[interval]
     candles = []
     for row in payload.get("data") or []:
         if not isinstance(row, dict):
@@ -545,35 +636,15 @@ def build_trigger_facts(
     *,
     close: float,
     monitor_candles: list[dict[str, Any]],
-    market_fetcher: Callable[..., dict[str, Any]],
-    market_cache: dict[tuple[str, str], dict[str, Any]],
-    now: datetime,
 ) -> dict[str, Any]:
-    """触发时由程序计算的执行参考：止损参考价、建议名义仓位，以及计划类型。"""
+    """触发时由程序计算的执行参考：止损参考价、建议名义仓位，以及计划类型。止损按监控周期的 ATR 计算。"""
     monitor = plan["monitor"]
     plan_type = monitor["plan_type"]
     short = plan["direction"] == "short"
-    daily = None  # 顺势计划的止损按日线 ATR 计算
-    if plan_type == "trend":
-        try:
-            cache_key = (plan["symbol"], DAILY_INTERVAL)
-            daily_payload = market_cache.get(cache_key)
-            if daily_payload is None:
-                daily_payload = market_fetcher(symbol=plan["symbol"], interval=DAILY_INTERVAL)
-                market_cache[cache_key] = daily_payload
-            rows = daily_payload.get("data") if daily_payload.get("status") == "success" else []
-            daily = higher_timeframe_facts(rows or [], now=now, period=INTERVAL_DURATIONS[DAILY_INTERVAL])
-        except Exception:
-            logger.exception("读取日线以计算触发执行参考失败 plan_id=%s", plan.get("plan_id"))
     entry = float(close)
     risk_pct = float(monitor["risk_pct"])
-    atr, atr_source = None, ""
-    if plan_type == "trend":
-        atr = (daily or {}).get("atr")
-        atr_source = f"日线 {ATR_PERIOD} 根"
-    if atr is None:
-        atr = wilder_atr(monitor_candles)
-        atr_source = f"{plan['interval']} K线 {ATR_PERIOD} 根"
+    atr = wilder_atr(monitor_candles)
+    atr_source = f"{plan['interval']} K线 {ATR_PERIOD} 根"
     facts: dict[str, Any] = {"plan_type": plan_type, "entry": entry, "risk_pct": risk_pct}
     if atr:
         stop = entry + ATR_STOP_MULTIPLE * atr if short else entry - ATR_STOP_MULTIPLE * atr
@@ -592,7 +663,7 @@ def _trigger_facts_text(facts: dict[str, Any] | None) -> str:
     if not facts:
         return ""
     plan_type = facts["plan_type"]
-    lines = [f"计划类型：{PLAN_TYPE_LABELS[plan_type]}（由程序按方向与日线通道方向是否一致标注）。"]
+    lines = [f"计划类型：{PLAN_TYPE_LABELS[plan_type]}（由程序按方向与监控周期的 55 根通道方向是否一致标注）。"]
     if facts.get("entry") is not None:
         lines.append(
             f"参考入场价：{float(facts['entry']):g}（触发K线收盘价；提醒送达可能晚于收盘，"
@@ -606,7 +677,7 @@ def _trigger_facts_text(facts: dict[str, Any] | None) -> str:
         )
         lines.append(
             f"建议名义仓位：不超过账户资金的 {float(facts['notional_ratio']):.1%}"
-            f"（按单笔风险 {float(facts['risk_pct']):.1%} 除以止损距离计算）。"
+            f"（按单笔风险 {float(facts['risk_pct']):g}% 除以止损距离计算）。"
         )
     if plan_type == "trend":
         lines.append("失效条件：监控周期的收盘价越过止损参考价。建议持有时间：以周计算，用跟踪止损退出，不设固定止盈。")
@@ -614,7 +685,7 @@ def _trigger_facts_text(facts: dict[str, Any] | None) -> str:
     else:
         lines.append("失效条件：监控周期的收盘价越过止损参考价。建议持有时间：以小时到天计算，由用户决定何时平仓。")
         lines.append(
-            "需要说明：无法判断大周期方向。" if plan_type == "unlabeled"
+            "需要说明：无法判断监控周期的通道方向。" if plan_type == "unlabeled"
             else "需要说明：历史回放没有显示出逆势做法有优势。"
         )
     return "\n".join(lines) + "\n以上数值由程序计算，是确定事实，直接引用，不要自行计算或改写。\n\n"
@@ -634,7 +705,7 @@ def build_order_notification(order: Any, plan: dict[str, Any], event_type: str) 
     name = f"订单 {order.order_id}：{order.symbol} {side}"
     if event_type == "order_filled":
         exit_text = (
-            "退出方式为跟踪止损，止损位随日线收盘上移"
+            "退出方式为跟踪止损，止损位随订单分析周期的 K 线收盘上移"
             if plan.get("exit_style") == "trailing_stop"
             else f"止盈价 {order.tp1:g}"
         )
@@ -652,16 +723,19 @@ async def _send_fixed_notice(
     text: str,
     destination: dict[str, str] | None,
     message_id: str,
-) -> bool:
+) -> tuple[bool, bool]:
+    """返回 (是否送达, 失败后是否值得重试)。"""
     if notice_sender is None or destination is None:
         logger.error("后台通知无法发送 message_id=%s configured=%s", message_id, notice_sender is not None)
-        return False
+        return False, True
     try:
         result = await notice_sender(text=text, destination=destination, message_id=message_id)
     except Exception:
         logger.exception("后台通知发送失败 message_id=%s", message_id)
-        return False
-    return int(result.get("code", -1)) == 0
+        return False, True
+    if int(result.get("code", -1)) == 0:
+        return True, True
+    return False, bool(result.get("retryable", True))
 
 
 async def deliver_order_notices(
@@ -692,18 +766,21 @@ async def deliver_order_notices(
         while notices and destination is not None:
             notice = notices[0]
             event_type = notice["event_type"]
-            sent = await _send_fixed_notice(
+            sent, retryable = await _send_fixed_notice(
                 notice_sender,
                 text=build_order_notification(bundle.order, plan_of(bundle.idea), event_type),
                 destination=destination,
                 message_id=f"{order_id}_{event_type}_{notice['attempt']}",
             )
             if not sent:
-                notice["attempt"] = int(notice.get("attempt") or 1) + 1
                 counts["failed"] += 1
-                break
+                if retryable:
+                    notice["attempt"] = int(notice.get("attempt") or 1) + 1
+                    break
+                # 飞书拒绝了这条通知，重试也不会成功：记日志后放弃它。
+                logger.error("后台通知被放弃 message_id=%s", f"{order_id}_{event_type}_{notice['attempt']}")
             notices.pop(0)
-            counts["sent"] += 1
+            counts["sent"] += int(sent)
         # 建立时没有记录会话的订单不发送通知，直接清除。
         if destination is None:
             notices.clear()
@@ -712,13 +789,13 @@ async def deliver_order_notices(
 
 
 def build_plan_monitor_event(plan: dict[str, Any], candle: dict[str, Any]) -> str:
-    interval = str(plan.get("interval") or PLAN_TYPE_DEFAULTS["unlabeled"]["interval"])
+    interval = str(plan.get("interval") or DEFAULT_MONITOR_INTERVAL)
     direction = "做空" if plan["direction"] == "short" else "做多"
     is_breakout = plan.get("monitor", {}).get("condition") == "zone_breakout"
     threshold = plan["zone_low"] if plan["direction"] == "short" else plan["zone_high"]
     comparison = "下方" if plan["direction"] == "short" else "上方"
     candle_time = _parse_time(candle.get("time"))
-    close_time = (candle_time + INTERVAL_DURATIONS[interval]).astimezone(ZoneInfo("Asia/Shanghai"))
+    close_time = (candle_time + INTERVAL_PERIODS[interval]).astimezone(ZoneInfo("Asia/Shanghai"))
     bar_time = close_time.strftime("%Y-%m-%d %H:%M CST")
     if is_breakout:
         previous_close = candle.get("previous_close")
@@ -731,16 +808,32 @@ def build_plan_monitor_event(plan: dict[str, Any], candle: dict[str, Any]) -> st
             else f"本根收盘 {float(candle['close']):g} 并{verb}观察区{boundary} {threshold:g}。"
         )
     else:
-        condition_text = (
-            f"已满足前收在线外、之后触及观察区并收回的规则；本次确认K线收盘回到 "
-            f"{threshold:g}{comparison}。"
-        )
+        extreme_text = f"（到达后{'最高' if plan['direction'] == 'short' else '最低'}价 {float(candle['extreme']):g}）"
+        if candle["rule"] == "retracement":
+            condition_text = (
+                f"价格已到达观察区{extreme_text}，本次确认K线收盘 {float(candle['close']):g}，"
+                f"自该极值回撤 {float(candle['retreat']):g} 点（{float(candle['retreat_pct']):.2f}%），"
+                f"达到回撤阈值 {float(candle['reversal_threshold']):g} 点。"
+            )
+        else:
+            condition_text = (
+                f"价格已到达观察区{extreme_text}，本次确认K线收盘 {float(candle['close']):g}，"
+                f"回到 {threshold:g}{comparison}。"
+            )
+    monitor = plan.get("monitor", {})
     trigger_rule = _trigger_rule(
         direction=plan["direction"],
-        condition=str(plan.get("monitor", {}).get("condition") or "zone_reclaim"),
+        condition=str(monitor.get("condition") or "zone_reclaim"),
         interval=interval,
         zone_low=plan["zone_low"],
         zone_high=plan["zone_high"],
+        reversal_atr=float(monitor.get("reversal_atr") or DEFAULT_REVERSAL_ATR),
+        reversal_threshold=candle.get("reversal_threshold"),
+    )
+    beyond_note = (
+        "注意：触发前价格曾有K线收盘越过观察区远端，属于“冲过目标位再回落”的走势；"
+        "历史回放显示这类入场结果较差，是否参与由用户决定。\n"
+        if candle.get("closed_beyond_zone") else ""
     )
     return (
         "【后台计划监控事件，非用户原话】\n"
@@ -750,7 +843,8 @@ def build_plan_monitor_event(plan: dict[str, Any], candle: dict[str, Any]) -> st
         f"{condition_text}观察区 {plan['zone_low']:g}–{plan['zone_high']:g}，"
         f"该根最高 {float(candle['high']):g}、最低 {float(candle['low']):g}、"
         f"收盘 {float(candle['close']):g}，K线收盘时间 {bar_time}。"
-        f"行情来源：{candle.get('source') or '行情数据接口'}。\n\n"
+        f"行情来源：{candle.get('source') or '行情数据接口'}。\n"
+        + beyond_note + "\n"
         + _trigger_facts_text(plan.get("monitor", {}).get("trigger_facts"))
         + "请结合本会话此前的计划和行情语境，判断它现在是否仍值得关注，并向用户解释。"
         "无论结论如何，都要报告程序已检测到的条件和价格事实；不要否认或改写触发事实，"
@@ -828,15 +922,15 @@ async def run_plan_monitor_cycle(
             if valid_until is not None:
                 valid_until = _as_utc(valid_until)
                 if valid_until <= current:
-                    # 一直没有触发的计划到期时先通知，通知送达后才标记为过期；失败则下一轮重试。
+                    # 一直没有触发的计划到期时先通知，通知送达后才标记为过期；发送失败且值得重试时留到下一轮。
                     attempt = int(monitor.get("expiry_notice_attempt") or 1)
-                    delivered = await _send_fixed_notice(
+                    delivered, retryable = await _send_fixed_notice(
                         notice_sender,
                         text=build_plan_expired_notification(plan),
                         destination=monitor.get("destination"),
                         message_id=f"{plan['plan_id']}_expired_{attempt}",
                     )
-                    if not delivered and monitor.get("destination"):
+                    if not delivered and retryable and monitor.get("destination"):
                         monitor["expiry_notice_attempt"] = attempt + 1
                         _save_monitor(plan)
                         counts["failed"] += 1
@@ -861,7 +955,7 @@ async def run_plan_monitor_cycle(
             created_at = _as_utc(created_at)
             candles = [c for c in _closed_candles(payload, current, interval) if c["_start"] >= created_at]
             if valid_until is not None:
-                duration = INTERVAL_DURATIONS[interval]
+                duration = INTERVAL_PERIODS[interval]
                 candles = [c for c in candles if c["_start"] + duration <= valid_until]
             previous_bar = str(monitor.get("last_entry_bar") or "")
             fresh = [c for c in candles if c["_start"].isoformat() > previous_bar]
@@ -881,36 +975,50 @@ async def run_plan_monitor_cycle(
                     candles=fresh,
                 )
             else:
+                # 回撤阈值按评估时监控周期已收盘 K 线（含触发 K 线）的末端 ATR 计算，补评估多根 K 线时共用同一个 ATR；
+                # 取不到 ATR 时为 0，只按收盘条件触发。
+                atr = wilder_atr(all_candles)
+                threshold = float(monitor.get("reversal_atr") or DEFAULT_REVERSAL_ATR) * atr if atr else 0.0
                 result = evaluate_zone_reclaim(
                     direction=plan["direction"],
                     zone_low=plan["zone_low"],
                     zone_high=plan["zone_high"],
                     already_touched=bool(monitor.get("zone_touched")),
-                    previous_close=previous_close,
+                    extreme=_optional_float(monitor.get("zone_extreme")),
+                    threshold=threshold,
                     candles=fresh,
+                    closed_beyond_zone=bool(monitor.get("closed_beyond_zone")),
                 )
                 monitor["zone_touched"] = result["zone_touched"]
+                monitor["zone_extreme"] = result["extreme"]
+                monitor["closed_beyond_zone"] = result["closed_beyond_zone"]
             monitor["last_entry_bar"] = fresh[-1]["_start"].isoformat()
             if result["triggered"]:
                 candle = result["candle"]
                 monitor["status"] = "notice_pending"
                 monitor["notification_attempt"] = 1
-                monitor["trigger_candle"] = {
+                trigger_candle = {
                     "time": candle["_start"].isoformat(),
                     "high": float(candle["high"]),
                     "low": float(candle["low"]),
                     "close": float(candle["close"]),
-                    **(
-                        {"previous_close": result["previous_close"]}
-                        if condition == "zone_breakout" and result["previous_close"] is not None
-                        else {}
-                    ),
                     "source": "Gate.io现货K线" if payload.get("market") == "crypto" else "AKShare K线",
                 }
+                if condition == "zone_breakout":
+                    if result["previous_close"] is not None:
+                        trigger_candle["previous_close"] = result["previous_close"]
+                else:
+                    # 提醒文本引用的触发事实：触发规则、到达后极值、回撤幅度、阈值和是否曾收盘越过区间远端。
+                    trigger_candle.update({
+                        key: result[key]
+                        for key in ("rule", "extreme", "retreat", "closed_beyond_zone")
+                    } | {"reversal_threshold": threshold})
+                    if result["rule"] == "retracement" and result["extreme"]:
+                        trigger_candle["retreat_pct"] = result["retreat"] / result["extreme"] * 100
+                monitor["trigger_candle"] = trigger_candle
                 try:
                     monitor["trigger_facts"] = build_trigger_facts(
                         plan, close=candle["close"], monitor_candles=all_candles,
-                        market_fetcher=market_fetcher, market_cache=market_cache, now=current,
                     )
                 except Exception:
                     logger.exception("计算触发执行参考失败 plan_id=%s", plan["plan_id"])

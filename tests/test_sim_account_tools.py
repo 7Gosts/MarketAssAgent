@@ -19,8 +19,8 @@ from tools.sim_account import (
 
 
 @pytest.fixture(autouse=True)
-def _no_daily_fetch(monkeypatch):
-    """开模拟单时会请求日线以标注类型；测试不访问网络。"""
+def _no_market_fetch(monkeypatch):
+    """开模拟单时会请求该周期的 K 线以标注类型；测试不访问网络。"""
     monkeypatch.setattr(plan_tracking, "fetch_market_data", lambda **_: {"status": "error"})
 
 
@@ -315,17 +315,17 @@ def test_take_profit_is_required_only_for_fixed_target_orders(monkeypatch, tmp_p
     TestingSession = sessionmaker(bind=engine)
     Base.metadata.create_all(bind=engine)
     monkeypatch.setattr(repo_module, "get_session", lambda: TestingSession())
-    from tests.test_plan_tracking import _daily_payload
+    from tests.test_plan_tracking import _channel_payload
 
     order = {"session_id": "feishu_exit_style", "symbol": "ETH_USDT", "direction": "long", "entry_price": 100.0, "stop_loss": 90.0}
 
     # 逆势订单默认用固定止盈，不填止盈时要求补充。
-    counter = simulate_open_position(**{**order, "daily_fetcher": lambda **_: _daily_payload("short"), "take_profit": None})
+    counter = simulate_open_position(**{**order, "market_fetcher": lambda **_: _channel_payload("short"), "take_profit": None})
     assert counter["status"] == "clarify"
     assert counter["missing_fields"] == ["take_profit"]
 
     trailing = simulate_open_position(**{
-        **order, "daily_fetcher": lambda **_: _daily_payload("short"), "exit_style": "trailing_stop",
+        **order, "market_fetcher": lambda **_: _channel_payload("short"), "exit_style": "trailing_stop",
     })
     assert trailing["status"] == "success"
     assert trailing["exit_style"] == "trailing_stop"
@@ -333,14 +333,14 @@ def test_take_profit_is_required_only_for_fixed_target_orders(monkeypatch, tmp_p
 
     # 未指定退出方式但填写了止盈时，按用户给的目标价固定止盈。
     with_target = simulate_open_position(**{
-        **order, "daily_fetcher": lambda **_: _daily_payload("long"), "take_profit": 130.0,
+        **order, "market_fetcher": lambda **_: _channel_payload("long"), "take_profit": 130.0,
         "request_id": "req_exit_style",
     })
     assert with_target["exit_style"] == "fixed_target"
 
     # 重复请求返回已建立的订单，退出方式以订单记录为准。
     retry = simulate_open_position(**{
-        **order, "daily_fetcher": lambda **_: _daily_payload("long"), "take_profit": 130.0,
+        **order, "market_fetcher": lambda **_: _channel_payload("long"), "take_profit": 130.0,
         "request_id": "req_exit_style", "exit_style": "trailing_stop",
     })
     assert (retry["created"], retry["order_id"], retry["exit_style"]) == (False, with_target["order_id"], "fixed_target")

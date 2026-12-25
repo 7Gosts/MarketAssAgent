@@ -38,4 +38,5 @@ class MarketFacts(BaseModel):
     requested_symbol: str | None = None
     resolution: dict[str, Any] | None = None
     request_key: str | None = None
-    higher_timeframe: dict[str, Any] | None = None
+    # 所分析周期的 55 根通道：方向、上下沿和 22 根 ATR，用于判断计划是顺势还是逆势。
+    channel: dict[str, Any] | None = None
