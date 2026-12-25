@@ -11,7 +11,7 @@ MessageRole = Literal["system", "user", "assistant", "tool"]
 _MA_REGIME_LABELS = {"bullish": "均线偏多", "bearish": "均线偏空", "mixed": "均线方向分化", "unavailable": "数据不足"}
 _MA_ALIGNMENT_LABELS = {"bullish": "多头排列", "bearish": "空头排列", "mixed": "均线交错", "unavailable": "数据不足"}
 _CANDLE_EVENT_LABELS = {"break_up": "向上突破", "break_down": "向下跌破", "inside": "内包整理"}
-_HTF_DIRECTION_LABELS = {"long": "向上", "short": "向下"}
+_CHANNEL_DIRECTION_LABELS = {"long": "向上", "short": "向下"}
 _SWING_STRUCTURE_LABELS = {
     "higher_highs_higher_lows": "高点与低点同步抬高",
     "lower_highs_lower_lows": "高点与低点同步下移",
@@ -83,10 +83,10 @@ def _present_market_analysis(analysis: Any) -> Any:
             if isinstance(candle, dict) else candle
             for candle in analysis["recent_candles"]
         ]
-    higher = analysis.get("higher_timeframe")
-    if isinstance(higher, dict):
-        analysis["higher_timeframe"] = {
-            **higher, "direction": _HTF_DIRECTION_LABELS.get(higher.get("direction"), higher.get("direction")),
+    channel = analysis.get("channel")
+    if isinstance(channel, dict):
+        analysis["channel"] = {
+            **channel, "direction": _CHANNEL_DIRECTION_LABELS.get(channel.get("direction"), channel.get("direction")),
         }
 
     return analysis

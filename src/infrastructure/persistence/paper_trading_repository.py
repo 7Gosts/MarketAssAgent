@@ -80,7 +80,7 @@ class CreateTrackedOrderCommand:
     timeout_bars: int | None = None
     meta: dict[str, Any] | None = None
     simulation_rule: dict[str, Any] | None = None
-    # 由代码标注的类型、大周期方向、初始止损价、退出方式等，随订单保存，不随模拟规则字段被覆盖。
+    # 由代码标注的类型、该周期的通道方向、初始止损价、退出方式等，随订单保存，不随模拟规则字段被覆盖。
     plan: dict[str, Any] | None = None
 
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from sqlalchemy import create_engine
@@ -13,10 +13,11 @@ from domain.trading.paper_trading_service import PaperTradingService
 from infrastructure.persistence.models import Base
 from infrastructure.persistence.paper_trading_repository import PaperTradingRepository
 from tools.sim_account import simulate_open_position
-from tests.test_higher_timeframe import NOW, _daily_rows
+from tests.test_higher_timeframe import NOW, _channel_rows
 
 SESSION_ID = "feishu_trailing"
-LAST_BAR_TIME = (NOW - timedelta(days=2)).isoformat()
+INTERVAL = "4h"
+LAST_BAR_TIME = (NOW - timedelta(hours=8)).isoformat()
 
 
 def _database(monkeypatch, tmp_path: Path):
@@ -42,14 +43,33 @@ def _open(symbol: str, direction: str, **extra):
     result = simulate_open_position(**{
         "session_id": SESSION_ID, "symbol": symbol, "direction": direction,
         "entry_price": 400.0, "stop_loss": 420.0 if direction == "short" else 380.0,
-        "position_state": "open", "exit_style": "trailing_stop", **extra,
+        "position_state": "open", "exit_style": "trailing_stop", "interval": INTERVAL, **extra,
     })
     assert result["status"] == "success", result
     return result
 
 
-def _daily(direction: str, *, last_open=None):
-    return lambda **_: {"status": "success", "data": _daily_rows(direction, last_open=last_open)}
+def _bars(direction: str, *, last_open: datetime | None = None):
+    """按订单的分析周期（4h）给出 K 线；其他周期返回错误。"""
+    def fetch(*, symbol, interval: str):
+        if interval != INTERVAL:
+            return {"status": "error", "message": f"unexpected interval {interval}"}
+        return {"status": "success", "data": _bars_for(direction, last_open=last_open), "interval": interval}
+    return fetch
+
+
+def _bars_for(direction: str, *, last_open: datetime | None = None) -> list[dict]:
+    """4h K 线：默认最后一根已收盘 K 线在 NOW 前 8 小时，收盘 438；ATR=3，多单跟踪位 429。"""
+    step = {"long": 2.0, "short": -2.0}.get(direction, 0.0)
+    last_open = last_open or NOW - timedelta(hours=8)
+    rows = []
+    for index in range(70):
+        close = 300 + step * index
+        rows.append({
+            "time": (last_open - timedelta(hours=4 * (70 - 1 - index))).isoformat(),
+            "open": close, "high": close + 1, "low": close - 1, "close": close, "volume": 10,
+        })
+    return rows
 
 
 def _stop(order_id: str) -> tuple[float | None, dict]:
@@ -72,7 +92,7 @@ def _set_last_price(order_id: str, price: float) -> None:
         repo.close()
 
 
-def test_trailing_stop_ratchets_once_per_daily_bar(monkeypatch, tmp_path: Path):
+def test_trailing_stop_ratchets_once_per_bar_of_the_order_interval(monkeypatch, tmp_path: Path):
     _database(monkeypatch, tmp_path)
     service = PaperTradingService()
     long_order = _open("ETH_USDT", "long")
@@ -84,8 +104,8 @@ def test_trailing_stop_ratchets_once_per_daily_bar(monkeypatch, tmp_path: Path):
     for order_id in (fixed["order_id"], pending["order_id"]):
         _set_last_price(order_id, 450.0)
     try:
-        # 最新一根已收盘日线收盘 438、ATR 为 3：多单止损上移到 438 - 3 × 3。
-        counts = service.update_trailing_stops(daily_fetcher=_daily("long"))
+        # 最新一根已收盘 4h K 线收盘 438、ATR 为 3：多单止损上移到 438 - 3 × 3。
+        counts = service.update_trailing_stops(market_fetcher=_bars("long"))
         assert counts["checked"] == 2  # 持仓中的跟踪止损订单；挂单和固定止盈订单不计入
         assert counts["updated"] == 1
         assert counts["items"][0]["order_id"] == long_order["order_id"]
@@ -94,18 +114,18 @@ def test_trailing_stop_ratchets_once_per_daily_bar(monkeypatch, tmp_path: Path):
         assert plan["trailing_stop"] == {"bar_time": LAST_BAR_TIME, "stop": 429.0}
         assert _stop(short_order["order_id"])[0] == 420.0  # 171 低于原止损，空单止损不下移
 
-        # 换一根日线后多单的跟踪位更低，止损不回落；空单上移到 162 + 3 × 3。
-        counts = service.update_trailing_stops(daily_fetcher=_daily("short", last_open=NOW - timedelta(days=1)))
+        # 换一根 4h K 线后多单的跟踪位更低，止损不回落；空单上移到 162 + 3 × 3。
+        counts = service.update_trailing_stops(market_fetcher=_bars("short", last_open=NOW - timedelta(hours=4)))
         assert (counts["checked"], counts["updated"]) == (2, 1)
         assert _stop(long_order["order_id"])[0] == 429.0
         assert _stop(short_order["order_id"]) == (
             171.0, {"plan_type": "unlabeled", "trend_direction": None, "initial_stop": 420.0, "exit_style": "trailing_stop",
                     "destination": None,
-                    "trailing_stop": {"bar_time": (NOW - timedelta(days=1)).isoformat(), "stop": 171.0}},
+                    "trailing_stop": {"bar_time": (NOW - timedelta(hours=4)).isoformat(), "stop": 171.0}},
         )
 
-        # 日线取不到时本轮不更新，下一轮再试。
-        counts = service.update_trailing_stops(daily_fetcher=lambda **_: {"status": "error"})
+        # K 线取不到时本轮不更新，下一轮再试。
+        counts = service.update_trailing_stops(market_fetcher=lambda **_: {"status": "error"})
         assert (counts["checked"], counts["updated"], counts["failed"]) == (2, 0, 2)
         assert _stop(long_order["order_id"])[0] == 429.0
 
@@ -138,15 +158,15 @@ def test_trailing_stop_never_moves_past_the_latest_traded_price(monkeypatch, tmp
     service = PaperTradingService()
     dipped = _open("ETH_USDT", "long")
     fresh = _open("ETH_USDT", "long")
-    # 最新日线收盘 438，跟踪位 429；市价已经跌到 410，这时把止损设到 429 会记下一笔并不存在的盈利。
+    # 最新 4h 收盘 438，跟踪位 429；市价已经跌到 410，这时把止损设到 429 会记下一笔并不存在的盈利。
     _set_last_price(dipped["order_id"], 410.0)
     try:
-        counts = service.update_trailing_stops(daily_fetcher=_daily("long"))
+        counts = service.update_trailing_stops(market_fetcher=_bars("long"))
         assert (counts["checked"], counts["updated"]) == (2, 0)
         assert _stop(dipped["order_id"])[0] == 380.0  # 没有最近成交价的订单也先不更新
 
         _set_last_price(dipped["order_id"], 450.0)
-        counts = service.update_trailing_stops(daily_fetcher=_daily("long"))
+        counts = service.update_trailing_stops(market_fetcher=_bars("long"))
         assert (counts["checked"], counts["updated"]) == (2, 1)
         assert _stop(dipped["order_id"])[0] == 429.0
     finally:

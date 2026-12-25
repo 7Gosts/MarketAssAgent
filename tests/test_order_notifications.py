@@ -163,7 +163,7 @@ def test_plan_expiry_notifies_before_marking_the_plan_expired(monkeypatch, datab
     tracking.start_plan_monitor(
         session_id="feishu_expiry", request_id="req_expiry_1", scope=scope, symbol="ETH_USDT", direction="short",
         entry_zone_low=2274.0, entry_zone_high=2283.0, valid_hours=1,
-        daily_fetcher=lambda **_: {"status": "error"},
+        market_fetcher=lambda **_: {"status": "error"},
     )
     after_expiry = datetime.now(timezone.utc) + timedelta(hours=2)
     sender = Sender(fail_first=1)
@@ -230,7 +230,7 @@ def test_notice_rejected_by_feishu_is_not_retried(monkeypatch, database):
     tracking.start_plan_monitor(
         session_id="feishu_expiry", request_id="req_expiry_rejected", scope=SCOPE, symbol="ETH_USDT", direction="short",
         entry_zone_low=2274.0, entry_zone_high=2283.0, valid_hours=1,
-        daily_fetcher=lambda **_: {"status": "error"},
+        market_fetcher=lambda **_: {"status": "error"},
     )
     after_expiry = datetime.now(timezone.utc) + timedelta(hours=2)
     sender = RejectingSender()

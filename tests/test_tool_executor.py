@@ -177,6 +177,10 @@ def test_plan_monitor_tool_exposes_optional_condition_modes() -> None:
     assert condition["enum"] == ["zone_reclaim", "zone_breakout"]
     assert condition["default"] == "zone_reclaim"
     assert "condition" not in spec.parameters["required"]
+    # 回撤阈值倍数默认 0.25，接受 0.05 到 5。
+    reversal = spec.parameters["properties"]["reversal_atr"]
+    assert (reversal["type"], reversal["default"], reversal["minimum"], reversal["maximum"]) == ("number", 0.25, 0.05, 5)
+    assert "reversal_atr" not in spec.parameters["required"]
 
 
 def test_cancel_plan_monitor_receives_user_instruction_from_runtime_context(monkeypatch) -> None:

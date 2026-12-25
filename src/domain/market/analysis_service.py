@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from config.runtime_config import get_postgres_dsn
@@ -11,6 +11,7 @@ from utils.logging_utils import get_logger
 
 from .facts import MarketFacts
 from .indicators import (
+    INTERVAL_PERIODS,
     _calculate_fib_levels,
     _calculate_key_levels,
     _calculate_ma,
@@ -21,7 +22,7 @@ from .indicators import (
     _normalize_key_levels_by_price,
     _round_price,
     _safe_float,
-    higher_timeframe_facts,
+    channel_facts,
 )
 from .structure import (
     _assess_structure_signals,
@@ -654,7 +655,7 @@ def _perform_market_analysis(
     force_refresh: bool = False,
     request_key: str | None = None,
 ) -> Dict[str, Any]:
-    """内部完整分析，供统一行情分析工具复用。"""
+    """内部完整分析，供统一行情分析工具复用。结果附带所分析周期的 55 根通道事实，用于判断计划是顺势还是逆势。"""
     logger.info("开始分析 %s %s 周期", symbol, interval)
 
     from tools.market_data import fetch_market_data
@@ -729,6 +730,11 @@ def _perform_market_analysis(
 
     swing_structure, swing_points = _build_swing_facts(klines)
     volume_state, volume_ratio = _build_volume_facts(klines)
+    period = INTERVAL_PERIODS.get(interval)
+    channel = (
+        channel_facts(klines, now=datetime.now(timezone.utc), period=period)
+        if period is not None else None
+    )
     facts = MarketFacts(
         symbol=resolved_symbol,
         interval=interval,
@@ -762,10 +768,7 @@ def _perform_market_analysis(
         requested_symbol=symbol if resolved_symbol != symbol else None,
         resolution=raw.get("resolution") if isinstance(raw.get("resolution"), dict) else None,
         request_key=item_key,
-        higher_timeframe=(
-            higher_timeframe_facts(klines, now=datetime.now(timezone.utc), period=timedelta(days=1))
-            if interval == "1d" else None
-        ),
+        channel=channel,
     )
 
     return {
